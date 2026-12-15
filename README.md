@@ -144,6 +144,23 @@ The guide proposes independent development with mock adapters first, followed
 by interface integration. Confirm ownership and dates with the team rather
 than treating them as requirements.
 
+## Team Kanban
+
+Planning board based on the implementation guide. The application tickets are
+not yet implemented; keep them in **Backlog** until work actually begins.
+Move a ticket to **In progress** or **Done** only when the team updates its
+status and verifies the corresponding work.
+
+| Owner | Backlog | In progress | Done |
+|---|---|---|---|
+| **Badr — Person 1: Knowledge & RAG** | [ ] EXP-01 Policy knowledge base<br>[ ] EXP-02 Bedrock ingestion and Chroma retrieval<br>[ ] EXP-03 Grounded worker and answer chain<br>[ ] EXP-04 Retrieval improvement experiment | — | — |
+| **Achint — Person 2: Agents & Workflow** | [ ] EXP-05 Typed state, masking, and triage<br>[ ] EXP-06 LangGraph workflow and routing<br>[ ] EXP-07 Reviewer and bounded retry<br>[ ] EXP-08 Human approval and thread memory | — | — |
+| **Pranav — Person 3: Tools, UI & Tests** | [ ] EXP-09 Synthetic claims and business tools<br>[ ] EXP-10 Streamlit interface<br>[ ] EXP-11 Audit log and privacy checks<br>[ ] EXP-12 Scenario suite and acceptance tests | — | — |
+
+Use the [ticket plan](#ticket-plan) for the detailed deliverables and
+acceptance evidence for each ticket. Update this board as work progresses;
+fixture files in the data pack alone do not mark an application ticket done.
+
 ## Shared interface contract
 
 The planned Python interfaces are:
