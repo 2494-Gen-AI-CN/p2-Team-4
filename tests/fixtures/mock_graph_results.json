@@ -1,0 +1,167 @@
+{
+  "answered": {
+    "request_id": "MOCK-001",
+    "route": "policy_question",
+    "outcome": "answered",
+    "answer": "CAD 40 per meal.",
+    "sources": [
+      "POL-001"
+    ],
+    "trace": [
+      "intake",
+      "triage",
+      "retrieve",
+      "draft",
+      "review",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  },
+  "completed": {
+    "request_id": "MOCK-002",
+    "route": "claim_lookup",
+    "outcome": "completed",
+    "answer": "EXP001: CAD 35 meal; receipt present.",
+    "sources": [],
+    "trace": [
+      "intake",
+      "triage",
+      "lookup",
+      "draft",
+      "review",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  },
+  "awaiting_approval": {
+    "request_id": "MOCK-003",
+    "route": "reimbursement_request",
+    "outcome": "awaiting_approval",
+    "answer": "Eligible for human approval.",
+    "sources": [
+      "POL-001",
+      "POL-003",
+      "POL-004",
+      "POL-006"
+    ],
+    "trace": [
+      "intake",
+      "triage",
+      "lookup",
+      "retrieve",
+      "draft",
+      "review",
+      "approval"
+    ],
+    "action_id": "MOCK-ACTION-003",
+    "proposal": {
+      "claim_id": "EXP001",
+      "amount": 35,
+      "description": "Create one simulated reimbursement submission; no payment."
+    }
+  },
+  "approved": {
+    "request_id": "MOCK-003",
+    "route": "reimbursement_request",
+    "outcome": "completed",
+    "answer": "Simulated submission created. No money transferred.",
+    "sources": [
+      "POL-001",
+      "POL-003",
+      "POL-004",
+      "POL-006"
+    ],
+    "trace": [
+      "intake",
+      "triage",
+      "lookup",
+      "retrieve",
+      "draft",
+      "review",
+      "approval",
+      "action",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  },
+  "rejected": {
+    "request_id": "MOCK-003",
+    "route": "reimbursement_request",
+    "outcome": "rejected",
+    "answer": "Human rejected the proposal. No submission created.",
+    "sources": [
+      "POL-001",
+      "POL-003",
+      "POL-004",
+      "POL-006"
+    ],
+    "trace": [
+      "intake",
+      "triage",
+      "lookup",
+      "retrieve",
+      "draft",
+      "review",
+      "approval",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  },
+  "escalated": {
+    "request_id": "MOCK-004",
+    "route": "reimbursement_request",
+    "outcome": "escalated",
+    "answer": "EXP002 exceeds the meal limit; manual review required.",
+    "sources": [
+      "POL-001",
+      "POL-007"
+    ],
+    "trace": [
+      "intake",
+      "triage",
+      "lookup",
+      "retrieve",
+      "draft",
+      "review",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  },
+  "tool_failure": {
+    "request_id": "MOCK-005",
+    "route": "claim_lookup",
+    "outcome": "escalated",
+    "answer": "Claim records are temporarily unavailable.",
+    "sources": [],
+    "trace": [
+      "intake",
+      "triage",
+      "lookup",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  },
+  "unsupported": {
+    "request_id": "MOCK-006",
+    "route": "policy_question",
+    "outcome": "answered",
+    "answer": "I do not know",
+    "sources": [],
+    "trace": [
+      "intake",
+      "triage",
+      "retrieve",
+      "draft",
+      "review",
+      "audit"
+    ],
+    "action_id": null,
+    "proposal": null
+  }
+}

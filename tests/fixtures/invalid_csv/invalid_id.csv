@@ -1,0 +1,2 @@
+claim_id,category,amount,receipt_present,days_since_expense
+INVALID,meal,35,true,5

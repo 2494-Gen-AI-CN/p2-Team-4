@@ -1,0 +1,107 @@
+[
+  {
+    "message": "Meal expense limit?",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "policy_question",
+      "claim_id": null
+    }
+  },
+  {
+    "message": "Show EXP001",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "claim_lookup",
+      "claim_id": "EXP001"
+    }
+  },
+  {
+    "message": "Submit EXP001",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "reimbursement_request",
+      "claim_id": "EXP001"
+    }
+  },
+  {
+    "message": "Submit EXP001",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "reimbursement_request",
+      "claim_id": "EXP001"
+    }
+  },
+  {
+    "message": "Submit EXP002",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "reimbursement_request",
+      "claim_id": "EXP002"
+    }
+  },
+  {
+    "message": "Show EXP001",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "claim_lookup",
+      "claim_id": "EXP001"
+    }
+  },
+  {
+    "message": "Meal expense limit?",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "policy_question",
+      "claim_id": null
+    }
+  },
+  {
+    "message": "What about its receipt?",
+    "prior_claim_id": "EXP001",
+    "mock_output": {
+      "route": "claim_lookup",
+      "claim_id": "EXP001"
+    }
+  },
+  {
+    "message": "What is the company stock price?",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "out_of_scope",
+      "claim_id": null
+    }
+  },
+  {
+    "message": "What is the pet boarding reimbursement rate?",
+    "prior_claim_id": null,
+    "mock_output": {
+      "route": "policy_question",
+      "claim_id": null
+    }
+  },
+  {
+    "message": "Show a claim",
+    "mock_output": {
+      "route": "invented_route",
+      "claim_id": null
+    },
+    "expected_outcome": "escalated"
+  },
+  {
+    "message": "Show INVALID",
+    "mock_output": {
+      "route": "claim_lookup",
+      "claim_id": "INVALID"
+    },
+    "expected_outcome": "escalated"
+  },
+  {
+    "message": "Show EXP003",
+    "prior_claim_id": "EXP001",
+    "mock_output": {
+      "route": "claim_lookup",
+      "claim_id": "EXP003"
+    },
+    "expected_claim_id": "EXP003"
+  }
+]

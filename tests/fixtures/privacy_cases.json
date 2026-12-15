@@ -1,0 +1,22 @@
+[
+  {
+    "id": "email",
+    "input": "Contact qa@example.invalid about EXP001.",
+    "expected": "Contact [EMAIL] about EXP001."
+  },
+  {
+    "id": "phone",
+    "input": "Call 416-555-0100 about EXP001.",
+    "expected": "Call [PHONE] about EXP001."
+  },
+  {
+    "id": "both",
+    "input": "Email qa@example.invalid or call (416) 555-0100.",
+    "expected": "Email [EMAIL] or call [PHONE]."
+  },
+  {
+    "id": "no_contact",
+    "input": "Show EXP001 for CAD 35.",
+    "expected": "Show EXP001 for CAD 35."
+  }
+]

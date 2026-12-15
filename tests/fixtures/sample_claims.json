@@ -1,0 +1,37 @@
+[
+  {
+    "claim_id": "EXP001",
+    "category": "meal",
+    "amount": 35,
+    "receipt_present": true,
+    "days_since_expense": 5
+  },
+  {
+    "claim_id": "EXP002",
+    "category": "meal",
+    "amount": 65,
+    "receipt_present": true,
+    "days_since_expense": 5
+  },
+  {
+    "claim_id": "EXP003",
+    "category": "hotel",
+    "amount": 180,
+    "receipt_present": true,
+    "days_since_expense": 5
+  },
+  {
+    "claim_id": "EXP004",
+    "category": "transport",
+    "amount": 25,
+    "receipt_present": false,
+    "days_since_expense": 5
+  },
+  {
+    "claim_id": "EXP005",
+    "category": "alcohol",
+    "amount": 30,
+    "receipt_present": true,
+    "days_since_expense": 5
+  }
+]

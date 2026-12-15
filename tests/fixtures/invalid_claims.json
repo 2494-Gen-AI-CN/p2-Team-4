@@ -1,0 +1,83 @@
+[
+  {
+    "case": "negative_amount",
+    "record": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "amount": -1,
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "negative_days",
+    "record": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "amount": 35,
+      "receipt_present": true,
+      "days_since_expense": -1
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "invalid_category",
+    "record": {
+      "claim_id": "EXP001",
+      "category": "unknown",
+      "amount": 35,
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "invalid_receipt",
+    "record": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "amount": 35,
+      "receipt_present": "maybe",
+      "days_since_expense": 5
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "invalid_amount",
+    "record": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "amount": "not-a-number",
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "invalid_id",
+    "record": {
+      "claim_id": "INVALID",
+      "category": "meal",
+      "amount": 35,
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "missing_field",
+    "record": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "expected": "controlled_validation_error"
+  },
+  {
+    "case": "missing_record",
+    "claim_id": "EXP999",
+    "expected": null
+  }
+]

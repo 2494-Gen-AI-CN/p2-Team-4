@@ -1,0 +1,159 @@
+[
+  {
+    "id": "valid_policy",
+    "request": "Meal expense limit?",
+    "documents": [
+      {
+        "id": "POL-001",
+        "category": "meal",
+        "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+        "chunk_id": "POL-001-0"
+      }
+    ],
+    "facts": {},
+    "feedback": "",
+    "mock_output": {
+      "answer": "CAD 40 per meal.",
+      "sources": [
+        "POL-001"
+      ],
+      "supported": true
+    },
+    "expected": "valid"
+  },
+  {
+    "id": "invented_citation",
+    "request": "Meal expense limit?",
+    "documents": [
+      {
+        "id": "POL-001",
+        "category": "meal",
+        "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+        "chunk_id": "POL-001-0"
+      }
+    ],
+    "facts": {},
+    "feedback": "",
+    "mock_output": {
+      "answer": "CAD 40 per meal.",
+      "sources": [
+        "POL-999"
+      ],
+      "supported": true
+    },
+    "expected": "validation_error"
+  },
+  {
+    "id": "unsupported",
+    "request": "What is the pet boarding reimbursement rate?",
+    "documents": [
+      {
+        "id": "POL-001",
+        "category": "meal",
+        "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+        "chunk_id": "POL-001-0"
+      }
+    ],
+    "facts": {},
+    "feedback": "",
+    "mock_output": {
+      "answer": "I do not know",
+      "sources": [],
+      "supported": false
+    },
+    "expected": "valid"
+  },
+  {
+    "id": "record_only",
+    "request": "Show EXP001",
+    "documents": [],
+    "facts": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "amount": 35,
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "feedback": "",
+    "mock_output": {
+      "answer": "EXP001: CAD 35 meal, receipt present, 5 days old.",
+      "sources": [],
+      "supported": true
+    },
+    "expected": "valid"
+  },
+  {
+    "id": "revision",
+    "request": "Submit EXP001",
+    "documents": [
+      {
+        "id": "POL-001",
+        "category": "meal",
+        "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+        "chunk_id": "POL-001-0"
+      },
+      {
+        "id": "POL-003",
+        "category": "general",
+        "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+        "chunk_id": "POL-003-0"
+      },
+      {
+        "id": "POL-004",
+        "category": "general",
+        "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+        "chunk_id": "POL-004-0"
+      },
+      {
+        "id": "POL-006",
+        "category": "approval",
+        "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+        "chunk_id": "POL-006-0"
+      },
+      {
+        "id": "POL-007",
+        "category": "approval",
+        "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present.",
+        "chunk_id": "POL-007-0"
+      }
+    ],
+    "facts": {
+      "claim_id": "EXP001",
+      "category": "meal",
+      "amount": 35,
+      "receipt_present": true,
+      "days_since_expense": 5
+    },
+    "feedback": "Do not say payment occurred; human approval is required.",
+    "mock_output": {
+      "answer": "EXP001 for CAD 35 is eligible for human approval. No payment has occurred.",
+      "sources": [
+        "POL-001",
+        "POL-003",
+        "POL-004",
+        "POL-006"
+      ],
+      "supported": true
+    },
+    "expected": "valid"
+  },
+  {
+    "id": "malformed",
+    "request": "Meal expense limit?",
+    "documents": [
+      {
+        "id": "POL-001",
+        "category": "meal",
+        "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+        "chunk_id": "POL-001-0"
+      }
+    ],
+    "facts": {},
+    "feedback": "",
+    "mock_output": {
+      "answer": 40,
+      "sources": "POL-001"
+    },
+    "expected": "validation_error"
+  }
+]

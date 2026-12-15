@@ -1,0 +1,46 @@
+[
+  {
+    "id": "approved",
+    "thread_id": "THREAD-01",
+    "action_id": "ACTION-01",
+    "decision": "approve",
+    "claim_id": "EXP001",
+    "expected_writes": 1
+  },
+  {
+    "id": "rejected",
+    "thread_id": "THREAD-02",
+    "action_id": "ACTION-02",
+    "decision": "reject",
+    "claim_id": "EXP001",
+    "expected_writes": 0
+  },
+  {
+    "id": "wrong_action",
+    "thread_id": "THREAD-01",
+    "action_id": "WRONG",
+    "decision": "approve",
+    "expected_writes": 0
+  },
+  {
+    "id": "wrong_thread",
+    "thread_id": "THREAD-OTHER",
+    "action_id": "ACTION-01",
+    "decision": "approve",
+    "expected_writes": 0
+  },
+  {
+    "id": "repeat_approved_action",
+    "thread_id": "THREAD-01",
+    "action_id": "ACTION-01",
+    "decision": "approve",
+    "expected_additional_writes": 0
+  },
+  {
+    "id": "direct_unapproved_tool",
+    "claim_id": "EXP001",
+    "action_id": "ACTION-03",
+    "approved": false,
+    "expected_writes": 0
+  }
+]

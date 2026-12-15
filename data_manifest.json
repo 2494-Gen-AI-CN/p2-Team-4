@@ -1,0 +1,39 @@
+{
+  "policy_count": 24,
+  "claim_count": 25,
+  "claim_expected_outcomes": {
+    "awaiting_approval": 13,
+    "escalated": 10,
+    "rejected": 2
+  },
+  "scenario_count": 10,
+  "validation": "Static data checks passed; no application or live AWS tests run.",
+  "files": {
+    "README_DATA.md": "c546eba0122b680e945383e5ac4efeb8c90559e1541f8b0294a018500eb169b3",
+    "data/claims.csv": "1f5c63c0ddffacf5ce014fb1e7834d87851e0ab5baed725b388f8fbe7e52e1c7",
+    "data/policies.json": "dce6756662d7fb17242579182f8c678e869fc788cdbaf749e30bfa9143821e0f",
+    "docs/policies.md": "e9284ccbadf0891af5ccf0a918d7dbf0d35fe5b48817fe0c71827db4ef228eea",
+    "evaluation.md": "f005aff1e055d5bcdea3b5daf541a1aa6d46fafb980aaa3167c1aa1985659f57",
+    "sample_log.jsonl": "a72f4b1c01ae86197244523ed3a3532752e55ce2b5d787504a48844bb76b7417",
+    "scenarios.md": "b17d8b46eecb4b1b19df6cbd365be5d88ad8d85f68bc27c8a2362306a54c44d1",
+    "tests/fixtures/approval_cases.json": "8ec192222f76a797b37c2ef2c59abb7c5a12e2649ce8e0331bad0b9f170934b4",
+    "tests/fixtures/audit_states.json": "23b3b8787373e194541e97610fca8e54fc9f42a8a0417c4f9d94cd6a22111d5c",
+    "tests/fixtures/claim_expectations.json": "8e1d1b8879e3a6793d7e9949d068a1be0ab8e12e2ec4bab2ab87fe9d157520f5",
+    "tests/fixtures/classifier_cases.json": "3b776d547c351182509fa3d1badcf2090284a5ce77e4def1f30e8990f3df062a",
+    "tests/fixtures/invalid_claims.json": "2bc4b63d5aed61a9aaae29ddee2b54b80a22a85a966831059c5be2f6049564c8",
+    "tests/fixtures/invalid_csv/invalid_amount.csv": "aa27d720d8daee4785eb2011d26fdc5dcf75e12a6374ec348b71cf83a6f59072",
+    "tests/fixtures/invalid_csv/invalid_category.csv": "18a003701faf9db6b345419970ea62df0bdfcd92089aa0e4788df5fe8b430f03",
+    "tests/fixtures/invalid_csv/invalid_id.csv": "04bd75f717b46db0e7a52d6d9eb58d307708d4e6e74b0d7930d43f03c1bc98c9",
+    "tests/fixtures/invalid_csv/invalid_receipt.csv": "1341b00ed56f85c5c5bebce2a76466ab446012aa52ea592694ce7ca81066c20f",
+    "tests/fixtures/invalid_csv/negative_amount.csv": "f954601765692f79a1c574f30d3097953fbb0777a526f7a03968beab652cfbda",
+    "tests/fixtures/invalid_csv/negative_days.csv": "4bdf352a5014971e070cfd2fe2d52cc0015da6f9a94bf1df1fbbd02f8710c1ae",
+    "tests/fixtures/mock_graph_results.json": "ab1027b4c68517eb314dfb82d5f107dcb81afdb62f01d59014ab8b870f3a0d90",
+    "tests/fixtures/privacy_cases.json": "aaec0a2f07dac0791472209fbf55100fe7a62da3d78e0e045cd2a667a5646fcb",
+    "tests/fixtures/retrieval_questions.json": "8693b934334707f0e6d76124e054887eff3bb5d4cc3415c43237c3deb24e0763",
+    "tests/fixtures/reviewer_cases.json": "00ab49e61820a8b75d38ae5bfb7ee0e63ac639d3d46d0cd2d69d9affb9580975",
+    "tests/fixtures/sample_claims.json": "32ea53569d6fbbfb187191f6439f0a01adff0f2072df5ca14140e2b7bceee036",
+    "tests/fixtures/sample_documents.json": "7ccadfb561bbb0b3be84b54e6d7095074de973f69fd4e6e3a51386ff5812bd97",
+    "tests/fixtures/scenarios.json": "cf644f56d654610974b4df52a540aa4a7b2efae402686f19fb0f629ee2f0838a",
+    "tests/fixtures/worker_cases.json": "f793ba0c05f869caa525b2c26fa60b6786c41a0e0fa450851b46fd762b1818d7"
+  }
+}

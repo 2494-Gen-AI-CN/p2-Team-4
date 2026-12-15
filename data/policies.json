@@ -1,0 +1,122 @@
+[
+  {
+    "id": "POL-001",
+    "category": "meal",
+    "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval."
+  },
+  {
+    "id": "POL-002",
+    "category": "hotel",
+    "content": "Hotel expenses are limited to a single-night stay in this prototype. The maximum amount for one night is CAD 200, inclusive. Amounts above CAD 200 are escalated for manual review. A receipt is required."
+  },
+  {
+    "id": "POL-003",
+    "category": "general",
+    "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically."
+  },
+  {
+    "id": "POL-004",
+    "category": "general",
+    "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid."
+  },
+  {
+    "id": "POL-005",
+    "category": "prohibited",
+    "content": "Alcohol purchases are not reimbursable. Reject claims in the alcohol category and do not create a reimbursement submission for them."
+  },
+  {
+    "id": "POL-006",
+    "category": "approval",
+    "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write."
+  },
+  {
+    "id": "POL-007",
+    "category": "approval",
+    "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present."
+  },
+  {
+    "id": "POL-008",
+    "category": "transport",
+    "content": "Business mileage may be recorded under the transport category. A receipt or supporting expense record must be present; this prototype does not calculate mileage rates. Claims are subject to the general submission deadline and human approval."
+  },
+  {
+    "id": "POL-009",
+    "category": "transport",
+    "content": "Business taxi, rideshare and public transit expenses are transport claims. Keep the receipt. No transport spending cap is specified in this prototype; all general eligibility checks and human approval still apply."
+  },
+  {
+    "id": "POL-010",
+    "category": "transport",
+    "content": "Parking and tolls incurred for business travel belong to the transport category. A receipt is required. The system does not calculate parking allowances or toll rates."
+  },
+  {
+    "id": "POL-011",
+    "category": "general",
+    "content": "All claim amounts in ExpenseGuard are expressed in Canadian dollars (CAD). The prototype does not convert foreign currencies. If a currency conversion is needed, refer the request to a person rather than estimating a rate."
+  },
+  {
+    "id": "POL-012",
+    "category": "general",
+    "content": "Each expense has a unique claim ID. Do not submit the same claim more than once. A repeated approved action with the same action ID must not create another submission record."
+  },
+  {
+    "id": "POL-013",
+    "category": "general",
+    "content": "If a receipt is missing, the employee should locate the supporting receipt and ask finance to review the claim. Until the record is corrected, the missing-receipt claim remains escalated and cannot be automatically submitted."
+  },
+  {
+    "id": "POL-014",
+    "category": "general",
+    "content": "If the amount, category, receipt indicator or expense age is incorrect, ask finance to correct the original record before further processing. The assistant may read claim records but does not edit them."
+  },
+  {
+    "id": "POL-015",
+    "category": "meal",
+    "content": "Meals purchased during business travel use the same meal category and standard per-meal expense limit. Business travel does not create a separate higher meal allowance. A receipt remains mandatory."
+  },
+  {
+    "id": "POL-016",
+    "category": "hotel",
+    "content": "A hotel claim represents one night only. Keep the hotel receipt as supporting documentation. Multi-night bookings are outside the prototype scope and should be referred for manual handling."
+  },
+  {
+    "id": "POL-017",
+    "category": "general",
+    "content": "A claim lookup reports stored claim facts, not proof of payment. A claim may be eligible, rejected or escalated after review; only a human-approved simulated submission is recorded by the action tool."
+  },
+  {
+    "id": "POL-018",
+    "category": "approval",
+    "content": "A policy exception request is referred to a person. The assistant cannot invent exceptions, waive required documents, change spending limits or bypass human approval."
+  },
+  {
+    "id": "POL-019",
+    "category": "approval",
+    "content": "A reimbursement submission created by ExpenseGuard is a simulated local record only. It does not transfer money, pay an employee or contact a bank. Actual payment processing is outside the prototype."
+  },
+  {
+    "id": "POL-020",
+    "category": "approval",
+    "content": "While a proposed submission is awaiting approval, a human may reject it to stop the action. The assistant must not cancel an already recorded submission or reverse a payment; those actions are outside the prototype."
+  },
+  {
+    "id": "POL-021",
+    "category": "general",
+    "content": "Use fictional claim identifiers instead of names or contact information. Mask email addresses and phone numbers before model calls or logs. Do not store bank account details or payment credentials."
+  },
+  {
+    "id": "POL-022",
+    "category": "general",
+    "content": "Only meal, hotel, transport and alcohol categories are represented by the claim dataset. Unknown categories or malformed records require manual review; do not assume eligibility for an unsupported category."
+  },
+  {
+    "id": "POL-023",
+    "category": "general",
+    "content": "An amount or number of days since expense cannot be negative. Claim data must contain an amount, recognized category, receipt indicator and expense age. Missing or invalid values are escalated rather than guessed."
+  },
+  {
+    "id": "POL-024",
+    "category": "approval",
+    "content": "When an action is pending, display the claim ID, amount and proposed simulated submission to the human reviewer. A decision applies only to the matching pending action and conversation; stale decisions must not create a new record."
+  }
+]

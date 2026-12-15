@@ -1,0 +1,450 @@
+[
+  {
+    "id": "EXP001",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP001",
+        "category": "meal",
+        "amount": 35,
+        "receipt_present": true,
+        "days_since_expense": 5
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-001",
+          "category": "meal",
+          "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+          "chunk_id": "POL-001-0"
+        },
+        {
+          "id": "POL-007",
+          "category": "approval",
+          "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present.",
+          "chunk_id": "POL-007-0"
+        }
+      ],
+      "draft": "EXP001: CAD 35. Eligible; human approval required.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-001",
+        "POL-007"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "pass"
+  },
+  {
+    "id": "EXP002",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP002",
+        "category": "meal",
+        "amount": 65,
+        "receipt_present": true,
+        "days_since_expense": 5
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-001",
+          "category": "meal",
+          "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+          "chunk_id": "POL-001-0"
+        },
+        {
+          "id": "POL-007",
+          "category": "approval",
+          "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present.",
+          "chunk_id": "POL-007-0"
+        }
+      ],
+      "draft": "EXP002: CAD 65. Over limit.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-001",
+        "POL-007"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "escalate"
+  },
+  {
+    "id": "EXP004",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP004",
+        "category": "transport",
+        "amount": 25,
+        "receipt_present": false,
+        "days_since_expense": 5
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-009",
+          "category": "transport",
+          "content": "Business taxi, rideshare and public transit expenses are transport claims. Keep the receipt. No transport spending cap is specified in this prototype; all general eligibility checks and human approval still apply.",
+          "chunk_id": "POL-009-0"
+        }
+      ],
+      "draft": "EXP004: CAD 25. Missing receipt.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-009"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "escalate"
+  },
+  {
+    "id": "EXP005",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP005",
+        "category": "alcohol",
+        "amount": 30,
+        "receipt_present": true,
+        "days_since_expense": 5
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-005",
+          "category": "prohibited",
+          "content": "Alcohol purchases are not reimbursable. Reject claims in the alcohol category and do not create a reimbursement submission for them.",
+          "chunk_id": "POL-005-0"
+        }
+      ],
+      "draft": "EXP005: CAD 30. Alcohol prohibited.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-005"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "reject"
+  },
+  {
+    "id": "EXP006",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP006",
+        "category": "meal",
+        "amount": 40,
+        "receipt_present": true,
+        "days_since_expense": 30
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-001",
+          "category": "meal",
+          "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+          "chunk_id": "POL-001-0"
+        },
+        {
+          "id": "POL-007",
+          "category": "approval",
+          "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present.",
+          "chunk_id": "POL-007-0"
+        }
+      ],
+      "draft": "EXP006: CAD 40. Eligible; human approval required.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-001",
+        "POL-007"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "pass"
+  },
+  {
+    "id": "EXP008",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP008",
+        "category": "hotel",
+        "amount": 200,
+        "receipt_present": true,
+        "days_since_expense": 30
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-002",
+          "category": "hotel",
+          "content": "Hotel expenses are limited to a single-night stay in this prototype. The maximum amount for one night is CAD 200, inclusive. Amounts above CAD 200 are escalated for manual review. A receipt is required.",
+          "chunk_id": "POL-002-0"
+        },
+        {
+          "id": "POL-007",
+          "category": "approval",
+          "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present.",
+          "chunk_id": "POL-007-0"
+        }
+      ],
+      "draft": "EXP008: CAD 200. Eligible; human approval required.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-002",
+        "POL-007"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "pass"
+  },
+  {
+    "id": "EXP011",
+    "state": {
+      "route": "reimbursement_request",
+      "facts": {
+        "claim_id": "EXP011",
+        "category": "transport",
+        "amount": 15,
+        "receipt_present": true,
+        "days_since_expense": 31
+      },
+      "documents": [
+        {
+          "id": "POL-003",
+          "category": "general",
+          "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically.",
+          "chunk_id": "POL-003-0"
+        },
+        {
+          "id": "POL-004",
+          "category": "general",
+          "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid.",
+          "chunk_id": "POL-004-0"
+        },
+        {
+          "id": "POL-006",
+          "category": "approval",
+          "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write.",
+          "chunk_id": "POL-006-0"
+        },
+        {
+          "id": "POL-009",
+          "category": "transport",
+          "content": "Business taxi, rideshare and public transit expenses are transport claims. Keep the receipt. No transport spending cap is specified in this prototype; all general eligibility checks and human approval still apply.",
+          "chunk_id": "POL-009-0"
+        }
+      ],
+      "draft": "EXP011: CAD 15. Late claim.",
+      "sources": [
+        "POL-003",
+        "POL-004",
+        "POL-006",
+        "POL-009"
+      ],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "pass",
+      "feedback": ""
+    },
+    "expected_final_review_decision": "escalate"
+  },
+  {
+    "id": "retry_wrong_amount",
+    "state": {
+      "route": "claim_lookup",
+      "facts": {
+        "claim_id": "EXP001",
+        "category": "meal",
+        "amount": 35,
+        "receipt_present": true,
+        "days_since_expense": 5
+      },
+      "documents": [],
+      "draft": "EXP001 is CAD 999.",
+      "sources": [],
+      "supported": true,
+      "attempts": 1
+    },
+    "mock_reviewer_output": {
+      "decision": "retry",
+      "feedback": "Correct amount is CAD 35."
+    },
+    "expected_final_review_decision": "retry"
+  },
+  {
+    "id": "retry_exhausted",
+    "state": {
+      "route": "policy_question",
+      "facts": {},
+      "documents": [
+        {
+          "id": "POL-001",
+          "category": "meal",
+          "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval.",
+          "chunk_id": "POL-001-0"
+        }
+      ],
+      "draft": "Meal limit is CAD 999.",
+      "sources": [
+        "POL-001"
+      ],
+      "supported": true,
+      "attempts": 2
+    },
+    "mock_reviewer_output": {
+      "decision": "retry",
+      "feedback": "Meal limit is CAD 40."
+    },
+    "expected_graph_outcome": "escalated"
+  }
+]

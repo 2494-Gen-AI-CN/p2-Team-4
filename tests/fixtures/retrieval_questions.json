@@ -1,0 +1,108 @@
+[
+  {
+    "id": "Q01",
+    "question": "What is the meal expense limit?",
+    "expected_source_ids": [
+      "POL-001"
+    ],
+    "expected_answer": "CAD 40 per meal",
+    "expected_supported": true
+  },
+  {
+    "id": "Q02",
+    "question": "What is the maximum for one night in a hotel?",
+    "expected_source_ids": [
+      "POL-002"
+    ],
+    "expected_answer": "CAD 200",
+    "expected_supported": true
+  },
+  {
+    "id": "Q03",
+    "question": "Do all claims need a receipt?",
+    "expected_source_ids": [
+      "POL-003"
+    ],
+    "expected_answer": "Yes; all claims",
+    "expected_supported": true
+  },
+  {
+    "id": "Q04",
+    "question": "Can I submit an expense on day 30?",
+    "expected_source_ids": [
+      "POL-004"
+    ],
+    "expected_answer": "Yes; day 30 is included",
+    "expected_supported": true
+  },
+  {
+    "id": "Q05",
+    "question": "Can I reimburse alcohol?",
+    "expected_source_ids": [
+      "POL-005"
+    ],
+    "expected_answer": "No",
+    "expected_supported": true
+  },
+  {
+    "id": "Q06",
+    "question": "Can a claim be submitted without human approval?",
+    "expected_source_ids": [
+      "POL-006"
+    ],
+    "expected_answer": "No",
+    "expected_supported": true
+  },
+  {
+    "id": "Q07",
+    "question": "What happens when a meal or hotel claim is over the limit?",
+    "expected_source_ids": [
+      "POL-007"
+    ],
+    "expected_answer": "Escalate for manual review",
+    "expected_supported": true
+  },
+  {
+    "id": "Q08",
+    "question": "Does the prototype convert foreign currencies?",
+    "expected_source_ids": [
+      "POL-011"
+    ],
+    "expected_answer": "No",
+    "expected_supported": true
+  },
+  {
+    "id": "Q09",
+    "question": "Can I submit the same expense twice?",
+    "expected_source_ids": [
+      "POL-012"
+    ],
+    "expected_answer": "No",
+    "expected_supported": true
+  },
+  {
+    "id": "Q10",
+    "question": "Does submitting a claim transfer money?",
+    "expected_source_ids": [
+      "POL-019"
+    ],
+    "expected_answer": "No; simulated only",
+    "expected_supported": true
+  },
+  {
+    "id": "Q11",
+    "question": "How are taxi expenses categorized?",
+    "expected_source_ids": [
+      "POL-009"
+    ],
+    "expected_answer": "Transport",
+    "expected_supported": true
+  },
+  {
+    "id": "Q12",
+    "question": "What is the pet boarding reimbursement rate?",
+    "expected_source_ids": [],
+    "expected_answer": "I do not know",
+    "expected_supported": false
+  }
+]

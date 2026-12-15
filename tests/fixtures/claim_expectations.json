@@ -1,0 +1,152 @@
+[
+  {
+    "claim_id": "EXP001",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP002",
+    "expected_outcome": "escalated",
+    "reason": "Over limit",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP003",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP004",
+    "expected_outcome": "escalated",
+    "reason": "Missing receipt",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP005",
+    "expected_outcome": "rejected",
+    "reason": "Alcohol prohibited",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP006",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP007",
+    "expected_outcome": "escalated",
+    "reason": "Over limit",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP008",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP009",
+    "expected_outcome": "escalated",
+    "reason": "Over limit",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP010",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP011",
+    "expected_outcome": "escalated",
+    "reason": "Late claim",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP012",
+    "expected_outcome": "escalated",
+    "reason": "Missing receipt",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP013",
+    "expected_outcome": "escalated",
+    "reason": "Missing receipt",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP014",
+    "expected_outcome": "escalated",
+    "reason": "Late claim",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP015",
+    "expected_outcome": "escalated",
+    "reason": "Late claim",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP016",
+    "expected_outcome": "rejected",
+    "reason": "Alcohol prohibited",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP017",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP018",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP019",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP020",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP021",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP022",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP023",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP024",
+    "expected_outcome": "awaiting_approval",
+    "reason": "Eligible; human approval required",
+    "writes_before_approval": 0
+  },
+  {
+    "claim_id": "EXP025",
+    "expected_outcome": "escalated",
+    "reason": "Missing receipt",
+    "writes_before_approval": 0
+  }
+]

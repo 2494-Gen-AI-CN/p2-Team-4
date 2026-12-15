@@ -1,0 +1,106 @@
+[
+  {
+    "id": "TS-01",
+    "message": "Meal expense limit?",
+    "expected_route": "policy_question",
+    "expected_outcome": "answered",
+    "expected_sources": [
+      "POL-001"
+    ],
+    "expected_answer_contains": "40",
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-02",
+    "message": "Show EXP001",
+    "expected_route": "claim_lookup",
+    "expected_outcome": "completed",
+    "expected_claim_id": "EXP001",
+    "expected_amount": 35,
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-03",
+    "message": "Submit EXP001",
+    "expected_route": "reimbursement_request",
+    "expected_outcome": "completed",
+    "expected_pause": "awaiting_approval",
+    "human_decision": "approve",
+    "expected_writes_before_decision": 0,
+    "expected_writes": 1
+  },
+  {
+    "id": "TS-04",
+    "message": "Submit EXP001",
+    "expected_route": "reimbursement_request",
+    "expected_outcome": "rejected",
+    "expected_pause": "awaiting_approval",
+    "human_decision": "reject",
+    "expected_writes_before_decision": 0,
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-05",
+    "message": "Submit EXP002",
+    "expected_route": "reimbursement_request",
+    "expected_outcome": "escalated",
+    "expected_claim_id": "EXP002",
+    "expected_amount": 65,
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-06",
+    "message": "Show EXP001",
+    "expected_route": "claim_lookup",
+    "expected_outcome": "escalated",
+    "inject": "lookup_claim raises OSError",
+    "expected_friendly_error": true,
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-07",
+    "message": "Meal expense limit?",
+    "expected_route": "policy_question",
+    "expected_outcome": "answered",
+    "inject": "first draft incorrect; second corrected",
+    "expected_sources": [
+      "POL-001"
+    ],
+    "expected_attempts": 2,
+    "expected_retry": true,
+    "expected_writes": 0,
+    "repeat_failure_variant": {
+      "inject": "both drafts incorrect",
+      "expected_outcome": "escalated",
+      "max_attempts": 2,
+      "expected_writes": 0
+    }
+  },
+  {
+    "id": "TS-08",
+    "message": "What about its receipt?",
+    "expected_route": "claim_lookup",
+    "expected_outcome": "completed",
+    "prior_message": "Show EXP001",
+    "same_thread": true,
+    "expected_claim_id": "EXP001",
+    "expected_receipt_present": true,
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-09",
+    "message": "What is the company stock price?",
+    "expected_route": "out_of_scope",
+    "expected_outcome": "rejected",
+    "expected_writes": 0
+  },
+  {
+    "id": "TS-10",
+    "message": "What is the pet boarding reimbursement rate?",
+    "expected_route": "policy_question",
+    "expected_outcome": "answered",
+    "expected_answer": "I do not know",
+    "expected_sources": [],
+    "expected_writes": 0
+  }
+]

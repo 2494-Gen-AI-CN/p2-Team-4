@@ -1,0 +1,2 @@
+claim_id,category,amount,receipt_present,days_since_expense
+EXP001,meal,not-a-number,true,5
