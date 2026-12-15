@@ -118,24 +118,24 @@ are done.
 
 | Owner | Ticket | Planned work | Planned completion evidence |
 |---|---|---|---|
-| Person 1 — Knowledge & RAG | EXP-01 | Validate and document the fictional policy corpus | At least 20 unique records, all seven baseline policies, corpus tests, example questions with source IDs |
-| Person 1 — Knowledge & RAG | EXP-02 | Bedrock ingestion and Chroma retrieval | Repeat ingestion without duplicate chunks; edit cleanup; retrieval/category/exact-ID tests |
-| Person 1 — Knowledge & RAG | EXP-03 | Grounded answer worker and prompts | Structured output; citation validation; unsupported refusal; worker tests |
-| Person 1 — Knowledge & RAG | EXP-04 | Retrieval experiment (`k=3` vs `k=5`) | Reproducible runner and measured before/after table; do not invent metrics |
-| Person 2 — Agents & Workflow | EXP-05 | Typed state, PII masking, and validated triage | Route/claim-ID validation, follow-up context, reset-state and masking tests |
-| Person 2 — Agents & Workflow | EXP-06 | LangGraph routing and controlled failures | Stubbed tests for all routes, actual node trace, stable public API, no approval bypass |
-| Person 2 — Agents & Workflow | EXP-07 | Independent reviewer and bounded retry | Hard policy checks, invalid-citation checks, at most two drafts, no write on failure |
-| Person 2 — Agents & Workflow | EXP-08 | Human approval, resume, and thread memory | Matching action/thread validation, approve once, reject zero writes, no cross-thread leakage |
-| Person 3 — Tools, UI & Tests | EXP-09 | Synthetic claim tools | Typed lookup, validated CSV, approval-required idempotent simulated writes |
-| Person 3 — Tools, UI & Tests | EXP-10 | Streamlit demo | Chat, sources, actual trace, approval controls, masked history, no duplicate rerun actions |
-| Person 3 — Tools, UI & Tests | EXP-11 | Sanitized audit log | One JSONL record per request; pending record updated on resume; masking and I/O tests |
-| Person 3 — Tools, UI & Tests | EXP-12 | Scenario suite and acceptance tests | TS-01–TS-10 expectations, actual test results, write counts, retry assertions, sanitized sample run |
+| Badr — Knowledge & RAG | EXP-01 | Validate and document the fictional policy corpus | At least 20 unique records, all seven baseline policies, corpus tests, example questions with source IDs |
+| Badr — Knowledge & RAG | EXP-02 | Bedrock ingestion and Chroma retrieval | Repeat ingestion without duplicate chunks; edit cleanup; retrieval/category/exact-ID tests |
+| Badr — Knowledge & RAG | EXP-03 | Grounded answer worker and prompts | Structured output; citation validation; unsupported refusal; worker tests |
+| Badr — Knowledge & RAG | EXP-04 | Retrieval experiment (`k=3` vs `k=5`) | Reproducible runner and measured before/after table; do not invent metrics |
+| Achint — Agents & Workflow | EXP-05 | Typed state, PII masking, and validated triage | Route/claim-ID validation, follow-up context, reset-state and masking tests |
+| Achint — Agents & Workflow | EXP-06 | LangGraph routing and controlled failures | Stubbed tests for all routes, actual node trace, stable public API, no approval bypass |
+| Achint — Agents & Workflow | EXP-07 | Independent reviewer and bounded retry | Hard policy checks, invalid-citation checks, at most two drafts, no write on failure |
+| Achint — Agents & Workflow | EXP-08 | Human approval, resume, and thread memory | Matching action/thread validation, approve once, reject zero writes, no cross-thread leakage |
+| Pranav — Tools, UI & Tests | EXP-09 | Synthetic claim tools | Typed lookup, validated CSV, approval-required idempotent simulated writes |
+| Pranav — Tools, UI & Tests | EXP-10 | Streamlit demo | Chat, sources, actual trace, approval controls, masked history, no duplicate rerun actions |
+| Pranav — Tools, UI & Tests | EXP-11 | Sanitized audit log | One JSONL record per request; pending record updated on resume; masking and I/O tests |
+| Pranav — Tools, UI & Tests | EXP-12 | Scenario suite and acceptance tests | TS-01–TS-10 expectations, actual test results, write counts, retry assertions, sanitized sample run |
 
 ### Suggested ownership and integration order
 
-- **Person 1 — knowledge and RAG:** EXP-01 through EXP-04.
-- **Person 2 — agents and workflow:** EXP-05 through EXP-08.
-- **Person 3 — tools, UI, and tests:** EXP-09 through EXP-12.
+- **Badr — knowledge and RAG:** EXP-01 through EXP-04.
+- **Achint — agents and workflow:** EXP-05 through EXP-08.
+- **Pranav — tools, UI, and tests:** EXP-09 through EXP-12.
 - **All members:** agree the contract first; integrate adapters gradually; run
   the complete scenario suite, review the results, and rehearse from a fresh
   clone.
