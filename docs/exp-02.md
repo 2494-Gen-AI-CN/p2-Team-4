@@ -135,7 +135,7 @@ the returned chunk IDs.
 
 ### Observed smoke-test output
 
-**Attempt 1 (2026-12-19), FAILED: Bedrock throttling, no retrieval result.**
+**Attempt 1 (2026-12-19), FAILED: Bedrock throttling (account quota is 0), no retrieval result.**
 
 The first `InvokeModel` call to Titan v2 was rejected:
 
@@ -147,7 +147,12 @@ FAILED tests/test_retrieval.py::test_live_titan_smoke
 1 failed, 43 deselected in 3.69s
 ```
 
+- Cause: this AWS account's applied Bedrock quota for Titan Text Embeddings V2 is 0. That
+  is a new-account restriction and can't be raised through a quota adjustment. An AWS
+  support case has been opened. Until the quota is lifted, every Titan call from this
+  account is throttled. Retries won't help, and the code is not at fault.
 - No embeddings were produced, so this run gives no evidence about retrieval quality.
 - It does show the error contract on a real provider failure: the botocore
   `ThrottlingException` surfaced as `IngestionError`, with the cause chained.
-- A successful live run has not been recorded yet.
+- A successful live run has not been recorded yet. Rerun the smoke test once the quota is
+  lifted, then record the output here.
