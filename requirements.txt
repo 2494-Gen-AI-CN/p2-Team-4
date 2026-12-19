@@ -1,0 +1,6 @@
+chromadb==1.5.9
+langchain-aws==1.10.0
+langchain-chroma==1.2.0
+langchain-core==1.9.0
+langchain-text-splitters==1.2.0
+pydantic==2.12.5
