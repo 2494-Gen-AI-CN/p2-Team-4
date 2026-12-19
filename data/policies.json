@@ -37,12 +37,12 @@
   {
     "id": "POL-008",
     "category": "transport",
-    "content": "Business mileage may be recorded under the transport category. A receipt or supporting expense record must be present; this prototype does not calculate mileage rates. Claims are subject to the general submission deadline and human approval."
+    "content": "Business mileage may be recorded under the transport category. A receipt is required; this prototype does not calculate mileage rates. Claims are subject to the general submission deadline and human approval."
   },
   {
     "id": "POL-009",
     "category": "transport",
-    "content": "Business taxi, rideshare and public transit expenses are transport claims. Keep the receipt. No transport spending cap is specified in this prototype; all general eligibility checks and human approval still apply."
+    "content": "Business taxi, rideshare and public transit expenses are transport claims. A receipt is required. No transport spending cap is specified in this prototype; all general eligibility checks and human approval still apply."
   },
   {
     "id": "POL-010",
