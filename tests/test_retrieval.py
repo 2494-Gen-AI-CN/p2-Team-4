@@ -26,6 +26,7 @@ from src.ingest import (
     CorpusValidationError,
     IngestionError,
     chunk_policies,
+    get_embeddings,
     ingest,
     load_corpus,
     main,
@@ -221,6 +222,14 @@ def test_collection_uses_cosine_space(ingested):
         assert collection.configuration["hnsw"]["space"] == "cosine"
     finally:
         client.close()
+
+
+def test_shared_embeddings_use_adaptive_retries(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    retries = get_embeddings().client.meta.config.retries
+    assert retries["mode"] == "adaptive"
+    assert retries["total_max_attempts"] == 5
 
 
 # Retrieval

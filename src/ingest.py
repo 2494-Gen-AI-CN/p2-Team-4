@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import chromadb
+from botocore.config import Config
 from chromadb.config import Settings
 from chromadb.errors import NotFoundError
 from langchain_aws import BedrockEmbeddings
@@ -36,6 +37,7 @@ POLICY_ID_PATTERN = re.compile(r"^POL-[0-9]{3}$")
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 80
 DISTANCE_SPACE = "cosine"
+BEDROCK_RETRY_CONFIG = Config(retries={"mode": "adaptive", "total_max_attempts": 5})
 
 
 class CorpusValidationError(ValueError):
@@ -61,12 +63,15 @@ def get_embeddings() -> Embeddings:
     """Shared Titan v2 embeddings for both indexing and queries.
 
     Building the client performs no network call; credentials resolve through
-    the boto3 default chain from AWS_PROFILE / AWS_REGION.
+    the boto3 default chain from AWS_PROFILE / AWS_REGION. Adaptive retries
+    back off client-side on ThrottlingException (5 attempts in total) instead
+    of failing after the default 3.
     """
     return BedrockEmbeddings(
         model_id=EMBEDDING_MODEL_ID,
         region_name=os.environ.get("AWS_REGION"),
         credentials_profile_name=os.environ.get("AWS_PROFILE"),
+        config=BEDROCK_RETRY_CONFIG,
     )
 
 
