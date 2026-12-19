@@ -16,6 +16,8 @@ AWS settings are read only from `AWS_PROFILE` / `AWS_REGION`, through the boto3 
 chain. No credentials go in code. langchain-aws 1.10.0 requires `boto3>=1.43.64`, and boto3
 comes in transitively, so this file does not pin it.
 
+The Bedrock client uses adaptive retries with 5 total attempts, which back off on `ThrottlingException`. Retries can't get past a quota of 0.
+
 ## Ingestion CLI
 
 ```bash
