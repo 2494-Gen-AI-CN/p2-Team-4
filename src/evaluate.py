@@ -15,9 +15,11 @@ import json
 import math
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timezone
@@ -35,6 +37,35 @@ UNAVAILABLE = "unavailable"
 UNSUPPORTED_ANSWER = "I do not know"
 EMBEDDING_ESTIMATE_LABEL = "estimate: ceil(characters / 4) per query; not observed"
 GRAPH_DEFAULT_K = 3  # the k Achint's retrieval node passes; the variant k overrides it
+_REFUSAL = {"answer": UNSUPPORTED_ANSWER, "sources": [], "supported": False}
+_NEGATION = ("no", "not", "never")
+# Answer correctness is a keyword heuristic, not a semantic judge. Each labelled
+# supported question maps to groups of alternative terms, built from the question
+# and its expected_answer. Every group needs at least one whole-word,
+# case-insensitive match. Unsupported questions (Q12) need the exact refusal.
+KEY_TERMS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "Q01": (("40",),),
+    "Q02": (("200",),),
+    "Q03": (("yes", "all", "every", "each", "regardless"),),
+    "Q04": (("30",), ("included", "inclusive", "including", "within")),
+    "Q05": (("not", "no", "prohibited"),),
+    "Q06": (_NEGATION,),
+    "Q07": (("escalate", "escalated", "escalates", "escalation", "manual review"),),
+    "Q08": (_NEGATION,),
+    "Q09": (_NEGATION,),
+    "Q10": (_NEGATION, ("simulated", "simulation", "simulate")),
+    "Q11": (("transport", "transportation"),),
+}
+# Yes/no questions also fail when the answer opens with the opposite word.
+OPPOSITE_OPENER: dict[str, str] = {
+    "Q03": "no",
+    "Q04": "no",
+    "Q05": "yes",
+    "Q06": "yes",
+    "Q08": "yes",
+    "Q09": "yes",
+    "Q10": "yes",
+}
 _SCENARIO_CHECKED = frozenset(
     {
         "expected_route",
@@ -156,7 +187,8 @@ def _latency_summary(samples: list[float]) -> dict[str, Any]:
 
 
 def _failure(stage: str, exc: BaseException) -> dict[str, str]:
-    return {"stage": stage, "error_type": type(exc).__name__, "message": str(exc)[:300]}
+    # No message text: provider errors can carry request text or PII.
+    return {"stage": stage, "error_type": type(exc).__name__}
 
 
 def _is_citation_error(exc: BaseException) -> bool:
@@ -275,16 +307,44 @@ def load_questions(path: Path) -> list[dict[str, Any]]:
             item
         ):
             raise ValueError(f"question {item.get('id')!r} is missing labelled fields")
+    missing = [
+        q["id"]
+        for q in questions
+        if q["expected_supported"] and q["id"] not in KEY_TERMS
+    ]
+    if missing:
+        raise ValueError(f"no answer key terms for supported questions {missing}")
     return questions
+
+
+def _normalize_for_terms(text: str) -> str:
+    """Casefold, and spell out "cannot" and "n't" so the term "not" matches them."""
+    text = text.casefold().replace("\u2019", "'").replace("cannot", "can not")
+    return re.sub(r"n't\b", " not", text)
+
+
+def _has_term(text: str, term: str) -> bool:
+    return re.search(rf"\b{re.escape(term)}\b", text) is not None
+
+
+def _answer_correct(question: Mapping[str, Any], answer: Mapping[str, Any]) -> bool:
+    if not question["expected_supported"]:
+        return answer == _REFUSAL
+    if not answer["supported"]:
+        return False
+    text = _normalize_for_terms(answer["answer"])
+    opener = OPPOSITE_OPENER.get(question["id"])
+    if opener and re.match(rf"\W*{opener}\b", text):
+        return False
+    return all(
+        any(_has_term(text, term) for term in group)
+        for group in KEY_TERMS[question["id"]]
+    )
 
 
 def _grounded(question: Mapping[str, Any], answer: Mapping[str, Any]) -> bool:
     if not question["expected_supported"]:
-        return answer == {
-            "answer": UNSUPPORTED_ANSWER,
-            "sources": [],
-            "supported": False,
-        }
+        return answer == _REFUSAL
     return answer["supported"] and set(question["expected_source_ids"]) <= set(
         answer["sources"]
     )
@@ -306,6 +366,7 @@ def _evaluate_question(
         "sources": None,
         "supported": None,
         "citation_valid": None,
+        "answer_correct": None,
         "grounded_pass": False,
         "failure": None,
     }
@@ -343,7 +404,12 @@ def _evaluate_question(
     timing["generate_ms"] = (time.perf_counter() - started) * 1000
     record.update(answer)
     record["citation_valid"] = set(answer["sources"]) <= set(retrieved)
-    record["grounded_pass"] = record["citation_valid"] and _grounded(question, answer)
+    record["answer_correct"] = _answer_correct(question, answer)
+    record["grounded_pass"] = (
+        record["citation_valid"]
+        and _grounded(question, answer)
+        and record["answer_correct"]
+    )
     return record, timing, usage
 
 
@@ -399,6 +465,9 @@ def evaluate_components(
         "hit_rate": _ratio(sum(r["hit"] for r in supported), len(supported)),
         "citation_validity": _ratio(
             sum(r["citation_valid"] for r in judged), len(judged)
+        ),
+        "answer_correctness": _ratio(
+            sum(r["answer_correct"] is True for r in records), len(records)
         ),
         "grounded_pass": _ratio(sum(r["grounded_pass"] for r in records), len(records)),
         "grounded_pass_supported": _ratio(
@@ -498,16 +567,30 @@ class _FixedK:
 
 
 class _CountingSubmit:
-    """Counts submissions that returned without raising (simulated writes)."""
+    """Routes every submit to one scenario's own submissions file; counts calls.
 
-    def __init__(self, inner: Callable[..., Any]) -> None:
+    Calls are not writes: a rejected, escalated or idempotent submit returns
+    normally but adds no row. Writes are counted from the file's rows.
+    """
+
+    def __init__(self, inner: Callable[..., Any], submissions_path: Path) -> None:
         self.inner = inner
-        self.writes = 0
+        self.submissions_path = submissions_path
+        self.calls = 0
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        result = self.inner(*args, **kwargs)
-        self.writes += 1
-        return result
+        self.calls += 1
+        return self.inner(
+            *args, **{**kwargs, "submissions_path": self.submissions_path}
+        )
+
+
+def _count_rows(path: Path) -> int:
+    """Rows in a simulated-submissions JSONL file; 0 when it does not exist."""
+    if not path.exists():
+        return 0
+    with path.open(encoding="utf-8") as handle:
+        return sum(1 for line in handle if line.strip())
 
 
 def _default_workflow() -> Callable[[str, str, Any], Mapping[str, Any]]:
@@ -522,7 +605,7 @@ def _default_workflow() -> Callable[[str, str, Any], Mapping[str, Any]]:
 
 
 def _wrap_adapters(
-    adapters: Any, k: int
+    adapters: Any, k: int, submissions_path: Path
 ) -> tuple[Any, _FixedK | None, _CountingSubmit | None]:
     if not dataclasses.is_dataclass(adapters) or isinstance(adapters, type):
         raise TypeError(
@@ -531,7 +614,11 @@ def _wrap_adapters(
     retriever = (
         _FixedK(adapters.retrieve_documents, k) if adapters.retrieve_documents else None
     )
-    submit = _CountingSubmit(adapters.submit_claim) if adapters.submit_claim else None
+    submit = (
+        _CountingSubmit(adapters.submit_claim, submissions_path)
+        if adapters.submit_claim
+        else None
+    )
     wrapped = dataclasses.replace(
         adapters, retrieve_documents=retriever, submit_claim=submit
     )
@@ -632,27 +719,39 @@ def _run_case(
     result: Mapping[str, Any] | None = None
     paused: Mapping[str, Any] | None = None
     writes_before: int | None = None
-    try:
-        adapters, retriever, submit = _wrap_adapters(make_adapters(case), k)
-        if case.get("prior_message"):
-            workflow(case["prior_message"], thread_id, adapters)
-        result = workflow(case["message"], thread_id, adapters)
-        if case.get("human_decision"):
-            paused, result = result, None
-            writes_before = submit.writes if submit else 0
-            action_id = paused.get("action_id")
-            if paused.get("outcome") != "awaiting_approval":
-                result = paused  # never resume a run that did not pause; score as is
-            elif resume is None:
-                record["reason"] = "resume unavailable (EXP-08 not wired)"
-            elif not action_id:
-                record["reason"] = "paused result has no action_id"
-            else:
-                result = resume(case["human_decision"], thread_id, action_id, adapters)
-    except Exception as exc:
-        record["failure"] = _failure("workflow", exc)
-    writes = submit.writes if submit else 0
+    # A fresh submissions file per scenario run, so writes are real rows and no
+    # run (another scenario, or the other k) sees an earlier run's submissions.
+    with tempfile.TemporaryDirectory(
+        prefix="exp04-submissions-", ignore_cleanup_errors=True
+    ) as tmp:
+        submissions = Path(tmp) / "submissions.jsonl"
+        rows_at_start = _count_rows(submissions)
+        try:
+            adapters, retriever, submit = _wrap_adapters(
+                make_adapters(case), k, submissions
+            )
+            if case.get("prior_message"):
+                workflow(case["prior_message"], thread_id, adapters)
+            result = workflow(case["message"], thread_id, adapters)
+            if case.get("human_decision"):
+                paused, result = result, None
+                writes_before = _count_rows(submissions) - rows_at_start
+                action_id = paused.get("action_id")
+                if paused.get("outcome") != "awaiting_approval":
+                    result = paused  # never resume a run that did not pause
+                elif resume is None:
+                    record["reason"] = "resume unavailable (EXP-08 not wired)"
+                elif not action_id:
+                    record["reason"] = "paused result has no action_id"
+                else:
+                    result = resume(
+                        case["human_decision"], thread_id, action_id, adapters
+                    )
+        except Exception as exc:
+            record["failure"] = _failure("workflow", exc)
+        writes = _count_rows(submissions) - rows_at_start
     record["writes"] = writes
+    record["submit_calls"] = submit.calls if submit else 0
     record["k_calls"] = retriever.calls if retriever else []
     record["checks"], record["unchecked"] = _score_case(
         case, result, writes, paused, writes_before
@@ -687,7 +786,9 @@ def evaluate_scenarios(
 
     ``make_adapters(case)`` builds the per-scenario adapters, including
     injected failures. The runner then swaps in a fixed-k retriever and a
-    write counter, so Achint's graph code is never modified.
+    submit wrapper that passes ``submissions_path=`` (a fresh temp file per
+    scenario run) to the inner ``submit_claim``, so Achint's graph code is
+    never modified. Writes are the rows that file gained.
     ``resume(decision, thread_id, action_id, adapters)`` follows the shared
     contract and receives the action_id from the paused result.
     """
@@ -777,6 +878,7 @@ def _component_rows(result: Mapping[str, Any]) -> list[tuple[str, str]]:
         ("Evidence recall (supported)", _cell(m["evidence_recall"])),
         ("Hit rate (supported)", _cell(m["hit_rate"])),
         ("Citation validity", _cell(m["citation_validity"])),
+        ("Answer correctness (keyword heuristic)", _cell(m["answer_correctness"])),
         ("Grounded answer pass rate (all)", _cell(m["grounded_pass"])),
         ("Grounded pass (supported)", _cell(m["grounded_pass_supported"])),
         ("Unsupported refusal", _cell(m["unsupported_refusal"])),

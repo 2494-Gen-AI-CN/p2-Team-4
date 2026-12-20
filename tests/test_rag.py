@@ -19,6 +19,7 @@ from langchain_core.messages import AIMessage
 
 from src.evaluate import (
     DEFAULT_QUESTIONS_PATH,
+    KEY_TERMS,
     REPO_ROOT,
     UNAVAILABLE,
     Rates,
@@ -33,6 +34,7 @@ from src.evaluate import (
 
 QUESTIONS = json.loads(DEFAULT_QUESTIONS_PATH.read_text(encoding="utf-8"))
 EXPECTED_BY_TEXT = {q["question"]: q["expected_source_ids"] for q in QUESTIONS}
+ANSWER_BY_TEXT = {q["question"]: q["expected_answer"] for q in QUESTIONS}
 ID_BY_TEXT = {q["question"]: q["id"] for q in QUESTIONS}
 FILLER = ["POL-020", "POL-021", "POL-022", "POL-023", "POL-024"]
 TEST_RATES = Rates("2026-12-19", 0.06, 0.24, 0.02)  # made-up test numbers
@@ -75,13 +77,14 @@ class RankedRetriever:
 def honest_generate(
     request: str, documents: list, facts: dict, feedback: str
 ) -> dict[str, Any]:
-    """Cites the expected evidence when it was retrieved, otherwise refuses."""
+    """Gives the labelled answer and cites the expected evidence when it was
+    retrieved, otherwise refuses."""
     assert facts == {} and feedback == ""
     expected = EXPECTED_BY_TEXT[request]
     ids = [doc["id"] for doc in documents]
     if expected and expected[0] in ids:
         return {
-            "answer": f"See {expected[0]}.",
+            "answer": f"{ANSWER_BY_TEXT[request]} (see {expected[0]}).",
             "sources": [expected[0]],
             "supported": True,
         }
@@ -122,6 +125,8 @@ def test_k5_finds_evidence_ranked_fourth_and_k3_misses_it() -> None:
         assert {call[2] for call in retriever.calls} == {None}
 
     k3, k5 = results[3]["metrics"], results[5]["metrics"]
+    assert k3["answer_correctness"] == {"num": 11, "den": 12}  # Q07 refused at k=3
+    assert k5["answer_correctness"] == {"num": 12, "den": 12}
     assert k3["evidence_recall"] == {"num": 10, "den": 11}
     assert k3["hit_rate"] == {"num": 10, "den": 11}
     assert k3["grounded_pass"] == {"num": 11, "den": 12}
@@ -221,8 +226,8 @@ def test_retrieve_and_generate_exceptions_are_recorded_not_raised() -> None:
     assert by_id["Q03"]["failure"] == {
         "stage": "retrieve",
         "error_type": "ConnectionError",
-        "message": "fake retrieval outage",
     }
+    assert by_id["Q03"]["answer_correct"] is None
     assert by_id["Q04"]["failure"]["stage"] == "generate"
     assert by_id["Q05"]["failure"]["error_type"] == "MalformedOutputError"
     metrics = result["metrics"]
@@ -238,8 +243,130 @@ def test_retrieve_and_generate_exceptions_are_recorded_not_raised() -> None:
     }  # Q03 failed, Q07 ranked 4th
     assert metrics["hit_rate"] == {"num": 9, "den": 11}
     assert metrics["grounded_pass"] == {"num": 8, "den": 12}
+    assert metrics["answer_correctness"] == {"num": 8, "den": 12}
     assert metrics["citation_validity"] == {"num": 9, "den": 9}
     assert len(result["questions"]) == 12
+
+
+# ------------------------------------------------------ answer correctness
+
+
+def _answer_for(question_id: str, text: str) -> dict[str, Any]:
+    question = next(q for q in QUESTIONS if q["id"] == question_id)
+    result = evaluate_components(
+        5,
+        retrieve=RankedRetriever(),
+        generate=_generate_overriding(
+            {
+                question_id: lambda: {
+                    "answer": text,
+                    "sources": list(question["expected_source_ids"]),
+                    "supported": True,
+                }
+            }
+        ),
+    )
+    return next(r for r in result["questions"] if r["id"] == question_id)
+
+
+def test_key_terms_cover_every_supported_question() -> None:
+    supported = {q["id"] for q in QUESTIONS if q["expected_supported"]}
+    assert set(KEY_TERMS) == supported
+
+
+@pytest.mark.parametrize(
+    ("question_id", "text"),
+    [
+        ("Q01", "Meals are reimbursed up to CAD 40 per meal (POL-001)."),
+        ("Q04", "Yes. Day 30 is included in the 30-day window (POL-004)."),
+        ("Q05", "Alcohol cannot be reimbursed (POL-005)."),
+        ("Q09", "You can't submit the same claim twice (POL-012)."),
+        ("Q10", "No. The submission is a simulated local record only (POL-019)."),
+    ],
+)
+def test_correct_answer_passes(question_id: str, text: str) -> None:
+    record = _answer_for(question_id, text)
+    assert record["answer_correct"] is True
+    assert record["grounded_pass"] is True
+
+
+@pytest.mark.parametrize(
+    ("question_id", "text"),
+    [
+        ("Q01", "The meal limit is CAD 50 (POL-001)."),
+        ("Q01", "The meal limit is CAD 400 (POL-001)."),
+        ("Q04", "Claims are due by day 30 (POL-004)."),
+        ("Q10", "No (POL-019)."),
+        ("Q05", "Yes, alcohol is reimbursable if not excessive (POL-005)."),
+        ("Q03", "No, receipts are optional (POL-003)."),
+    ],
+    ids=["wrong_number", "number_not_whole_word", "missing_inclusion_term",
+         "missing_simulated_term", "q05_opens_with_yes", "q03_opens_with_no"],
+)  # fmt: skip
+def test_wrong_or_incomplete_answer_fails_with_valid_citations(
+    question_id: str, text: str
+) -> None:
+    record = _answer_for(question_id, text)
+    assert record["citation_valid"] is True
+    assert record["answer_correct"] is False
+    assert record["grounded_pass"] is False
+
+
+def test_supported_question_without_key_terms_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "questions.json"
+    path.write_text(
+        json.dumps([{"id": "Q99", "question": "New?", "expected_source_ids": [],
+                     "expected_answer": "Yes", "expected_supported": True}]),
+        encoding="utf-8",
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="Q99"):
+        evaluate_components(
+            3, retrieve=RankedRetriever(), generate=honest_generate,
+            questions_path=path,
+        )  # fmt: skip
+
+
+# ---------------------------------------------------------------- errors
+
+
+SECRET = "jordan.sample@example.com 416-555-0199 ThrottlingException details"
+
+
+class ClientError(Exception):
+    """Stand-in for a botocore error whose message carries provider text."""
+
+
+def test_recorded_failures_carry_no_exception_text() -> None:
+    retriever = RankedRetriever()
+
+    def retrieve(query: str, k: int = 3, category: str | None = None) -> list:
+        if ID_BY_TEXT[query] == "Q03":
+            raise ClientError(SECRET)
+        return retriever(query, k=k, category=category)
+
+    def broken() -> Any:
+        raise ClientError(SECRET)
+
+    components = evaluate_components(
+        3, retrieve=retrieve, generate=_generate_overriding({"Q04": broken})
+    )
+    graph = FakeGraph()
+
+    def crashing(message: str, thread_id: str, adapters: FakeAdapters) -> dict:
+        if adapters.case["id"] == "TS-06":
+            raise ClientError(SECRET)
+        return graph.workflow(message, thread_id, adapters)
+
+    scenarios = _run_scenarios(graph, workflow=crashing)
+    by_id = {r["id"]: r for r in components["questions"]}
+    assert by_id["Q03"]["failure"] == {"stage": "retrieve", "error_type": "ClientError"}
+    assert by_id["Q04"]["failure"] == {"stage": "generate", "error_type": "ClientError"}
+    ts06 = next(r for r in scenarios["scenarios"] if r["id"] == "TS-06")
+    assert ts06["failure"] == {"stage": "workflow", "error_type": "ClientError"}
+    dumped = json.dumps([components, scenarios])
+    for fragment in ("jordan.sample@example.com", "416-555-0199",
+                     "ThrottlingException", "ThrottlingException details"):  # fmt: skip
+        assert fragment not in dumped
 
 
 def test_same_inputs_give_identical_metrics() -> None:
@@ -423,6 +550,29 @@ def test_cli_scenarios_reports_not_wired(tmp_path: Path, capsys) -> None:
 # ------------------------------------------------------------- scenarios
 
 
+def fake_submit_claim(
+    claim_id: str, action_id: str, approved: bool = False, *, submissions_path: Path
+) -> dict[str, str]:
+    """Test stand-in with the write semantics of EXP-09's submit_claim."""
+
+    def result(status: str) -> dict[str, str]:
+        return {"status": status, "action_id": action_id}
+
+    if approved is not True:
+        return result("rejected")
+    path = Path(submissions_path)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    rows = [json.loads(line) for line in lines if line.strip()]
+    for row in rows:
+        if row["action_id"] == action_id:  # idempotent repeat: no new row
+            return result("completed" if row["claim_id"] == claim_id else "rejected")
+    if any(row["claim_id"] == claim_id for row in rows):
+        return result("rejected")  # claim already submitted
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"claim_id": claim_id, "action_id": action_id}) + "\n")
+    return result("completed")
+
+
 @dataclass(frozen=True)
 class FakeAdapters:
     """Shape-compatible stand-in for WorkflowAdapters, plus the scenario case."""
@@ -443,15 +593,23 @@ class FakeGraph:
         self.retrievals: list[dict[str, Any]] = []
         self.threads: list[tuple[str, str]] = []
         self.resumes: list[tuple[str, str, str]] = []
+        self.submission_paths: list[Path] = []
+        # (claim_id, action_id or None for the paused one, approved) per submit
+        # that an "approve" decision makes.
+        self.approve_submits: list[tuple[str, str | None, bool]] = [
+            ("EXP001", None, True)
+        ]
 
     def make_adapters(self, case: dict[str, Any]) -> FakeAdapters:
         def retrieve(query: str, k: int = 3, category: str | None = None) -> list:
             self.retrievals.append({"case": case["id"], "k": k, "category": category})
             return []
 
-        return FakeAdapters(
-            retrieve_documents=retrieve, submit_claim=lambda *a, **kw: None, case=case
-        )
+        def submit(*args: Any, **kwargs: Any) -> dict[str, str]:
+            self.submission_paths.append(kwargs["submissions_path"])
+            return fake_submit_claim(*args, **kwargs)
+
+        return FakeAdapters(retrieve_documents=retrieve, submit_claim=submit, case=case)
 
     def workflow(self, message: str, thread_id: str, adapters: FakeAdapters) -> dict:
         self.threads.append((thread_id, message))
@@ -487,7 +645,10 @@ class FakeGraph:
         if action_id != "act-fake-1":
             raise ValueError("action_id does not match the pending action")
         if decision == "approve":
-            adapters.submit_claim("EXP001", action_id, approved=True)
+            for claim_id, submit_action, approved in self.approve_submits:
+                adapters.submit_claim(
+                    claim_id, submit_action or action_id, approved=approved
+                )
         outcome = "completed" if decision == "approve" else "rejected"
         return {"route": adapters.case["expected_route"], "outcome": outcome,
                 "answer": "", "sources": [], "trace": ["approval", "audit"]}  # fmt: skip
@@ -526,8 +687,10 @@ def test_scenarios_all_pass_with_resume_and_count_writes() -> None:
     assert result["metrics"]["scenario_pass"] == {"num": 10, "den": 10}
     by_id = {r["id"]: r for r in result["scenarios"]}
     assert by_id["TS-03"]["writes"] == 1
+    assert by_id["TS-03"]["submit_calls"] == 1
     assert by_id["TS-03"]["checks"]["writes_before_decision"]["actual"] == 0
     assert by_id["TS-04"]["writes"] == 0
+    assert by_id["TS-04"]["submit_calls"] == 0
     assert graph.resumes == [
         ("approve", "eval-k5-TS-03", "act-fake-1"),
         ("reject", "eval-k5-TS-04", "act-fake-1"),
@@ -550,6 +713,61 @@ def test_missing_resume_fails_approval_scenarios_without_dropping_them() -> None
         assert not by_id[scenario_id]["passed"]
         assert by_id[scenario_id]["reason"] == "resume unavailable (EXP-08 not wired)"
         assert by_id[scenario_id]["writes"] == 0
+
+
+def test_rejected_submit_counts_no_write() -> None:
+    graph = FakeGraph()
+    graph.approve_submits = [("EXP001", None, False)]
+    ts03 = next(r for r in _run_scenarios(graph)["scenarios"] if r["id"] == "TS-03")
+    assert ts03["submit_calls"] == 1
+    assert ts03["writes"] == 0
+    assert not ts03["checks"]["writes"]["passed"] and not ts03["passed"]
+
+
+def test_duplicate_submits_count_one_write() -> None:
+    graph = FakeGraph()
+    graph.approve_submits = [
+        ("EXP001", None, True),
+        ("EXP001", None, True),  # same action: idempotent, no new row
+        ("EXP001", "act-fake-2", True),  # same claim: already submitted
+    ]
+    ts03 = next(r for r in _run_scenarios(graph)["scenarios"] if r["id"] == "TS-03")
+    assert ts03["submit_calls"] == 3
+    assert ts03["writes"] == 1
+    assert ts03["passed"]
+
+
+def test_write_before_the_decision_is_counted_from_the_file() -> None:
+    graph = FakeGraph()
+
+    def early(message: str, thread_id: str, adapters: FakeAdapters) -> dict:
+        if adapters.case["id"] == "TS-03":
+            adapters.submit_claim("EXP001", "act-early", approved=True)
+        return graph.workflow(message, thread_id, adapters)
+
+    ts03 = next(
+        r for r in _run_scenarios(graph, workflow=early)["scenarios"]
+        if r["id"] == "TS-03"
+    )  # fmt: skip
+    check = ts03["checks"]["writes_before_decision"]
+    assert check["actual"] == 1 and not check["passed"]
+    assert ts03["writes"] == 1  # the approval's submit hit "already submitted"
+    assert ts03["submit_calls"] == 2
+
+
+def test_k_runs_do_not_share_submission_state() -> None:
+    graph = FakeGraph()
+    runs = {k: _run_scenarios(graph, k=k) for k in (3, 5)}
+    for k, result in runs.items():
+        ts03 = next(r for r in result["scenarios"] if r["id"] == "TS-03")
+        # k=5 would hit "already submitted" if it reused the k=3 file.
+        assert ts03["writes"] == 1 and ts03["passed"], k
+    paths = graph.submission_paths
+    assert len(paths) == 2 and paths[0] != paths[1]
+    runtime = (REPO_ROOT / "runtime").resolve()
+    for path in paths:
+        assert not Path(path).exists()  # temp file is removed after its run
+        assert runtime not in Path(path).resolve().parents
 
 
 def test_resume_receives_the_paused_action_id() -> None:

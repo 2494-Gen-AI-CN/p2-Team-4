@@ -24,15 +24,17 @@ Only `k`, the number of chunks `retrieve_documents` returns.
 
 ## Metrics and denominators
 
-Every rate is reported as `passed/denominator`. A question or scenario that raised an exception stays in the denominator and counts as not passed. Failures are recorded with their stage and error type, never dropped.
+Every rate is reported as `passed/denominator`. A question or scenario that raised an exception stays in the denominator and counts as not passed. Failures are recorded with their stage and error type only, never dropped. The exception message is not stored, because provider errors (and the ingestion and retrieval errors that wrap them) can carry request text or personal data.
 
 | Metric | Definition | Denominator |
 |---|---|---|
 | Evidence recall | Σ \|expected ∩ retrieved\| / Σ \|expected\| | expected IDs over the 11 supported questions |
 | Hit rate | Questions where every expected ID was retrieved | 11 supported questions |
 | Citation validity | Answer `sources` ⊆ retrieved IDs. A `CitationError` raised by `generate_answer` counts as invalid. | questions whose generation returned an answer or raised `CitationError` |
-| Grounded answer pass rate | Citations valid, `supported` matches the label, and the sources include the expected ID. Q12 passes only on exactly `{"answer": "I do not know", "sources": [], "supported": false}`. | 12 questions, also split into supported (11) and unsupported (1) |
+| Answer correctness | **Keyword heuristic, not a semantic judge.** Each supported question has key-term groups in `KEY_TERMS` (`src/evaluate.py`), built from the question and its `expected_answer`. Every group needs at least one term, matched case-insensitively on word boundaries, after "cannot" and "n't" are spelled out as "not". Yes/no questions also fail when the answer opens with the opposite word ("yes" when No is expected, "no" when Yes is expected). The answer must also be `supported`. Q12 needs the exact refusal. A failed retrieval or generation counts as not correct. | 12 questions |
+| Grounded answer pass rate | Citations valid, `supported` matches the label, the sources include the expected ID, and the answer is correct (row above). Q12 passes only on exactly `{"answer": "I do not know", "sources": [], "supported": false}`. | 12 questions, also split into supported (11) and unsupported (1) |
 | Full scenario pass rate | Every checked assertion passes: route, outcome, sources, answer (exact or contains), writes, pause before decision, zero writes before decision, attempts. Expected sources pass when they are a subset of the actual sources; an empty expectation means exactly empty. TS-07 also needs its repeat-failure variant to pass. Assertions the workflow result cannot show (for example claim amount) are listed as unchecked and never counted as passed. | 10 scenarios |
+| Writes | Rows the scenario's own submissions file gained: each scenario run, at each k, passes a fresh temporary `submissions.jsonl` to `submit_claim` through `submissions_path=`. A rejected, escalated or idempotent duplicate submit adds no row and counts 0. Writes before the decision are counted the same way at the pause. The number of submit calls is recorded separately as `submit_calls`. | per scenario |
 | Latency | Wall-clock time per call with `perf_counter`, median and max, reported separately for retrieval and generation | calls that ran |
 | Estimated Bedrock cost | See below | one full component run |
 
@@ -53,7 +55,8 @@ python -m src.evaluate components --k 3 --out runtime/eval/components_k3.json $R
 python -m src.evaluate components --k 5 --out runtime/eval/components_k5.json $RATES
 python -m src.evaluate compare runtime/eval/components_k3.json runtime/eval/components_k5.json
 
-# After graph integration (adapters wired on integration day):
+# After graph integration (adapters wired on integration day; the submit_claim
+# adapter must accept submissions_path=, as EXP-09's submit_claim does):
 python -m src.evaluate scenarios --k 3 --out runtime/eval/scenarios_k3.json
 python -m src.evaluate scenarios --k 5 --out runtime/eval/scenarios_k5.json
 python -m src.evaluate compare runtime/eval/scenarios_k3.json runtime/eval/scenarios_k5.json
@@ -68,6 +71,7 @@ The runner refuses to overwrite an existing output without `--force`. Each outpu
 | Evidence recall on supported questions | Not measured | Not measured |
 | Hit rate on supported questions | Not measured | Not measured |
 | Citation validity | Not measured | Not measured |
+| Answer correctness (keyword heuristic) | Not measured | Not measured |
 | Grounded answer pass rate | Not measured | Not measured |
 | Full scenario pass rate | Not measured | Not measured |
 | Latency (retrieval / generation, median) | Not measured | Not measured |
@@ -82,6 +86,7 @@ Model IDs, region, rate date and commit: not recorded yet (no run).
 - There is a single run per variant. Temperature 0 reduces variation in the model's output but does not guarantee identical output across runs.
 - Latency includes network time and Bedrock's adaptive retries (up to 5 attempts). Token usage from failed attempts is not captured.
 - Embedding cost is an estimate, not an observation.
+- Answer correctness is a keyword heuristic. It catches a wrong limit, a missing qualifier or an answer that opens with the wrong yes/no, but it can pass a wrong answer that happens to contain the key terms, and fail a correct one worded without them.
 - Scenario checks cover only what the workflow result exposes. Unchecked assertions are listed per scenario.
 
 ## Decision on final k
