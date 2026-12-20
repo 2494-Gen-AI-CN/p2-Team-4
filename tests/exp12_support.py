@@ -1,0 +1,246 @@
+import copy
+import importlib
+import json
+import re
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / 'tests' / 'fixtures'
+
+
+def read_rows(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+
+
+def mask(text):
+    text = re.sub(r'[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}', '[EMAIL]', text)
+    return re.sub(r'(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}(?!\w)', '[PHONE]', text)
+
+
+class Blocked(Exception):
+    """A missing integration prerequisite, not a passing test."""
+
+
+class MockBackend:
+    def __init__(self, directory, fault=None):
+        self.submissions = directory / 'submissions.jsonl'
+        self.audit = directory / 'audit.jsonl'
+        self.fault = fault
+        self.samples = json.loads((FIXTURES / 'mock_graph_results.json').read_text(encoding='utf-8'))
+        self.pending = {}
+        self.last_claim = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def record(self, result, message):
+        rows = {row['request_id']: row for row in read_rows(self.audit)}
+        rid = result['request_id']
+        old = rows.get(rid, {})
+        rows[rid] = {
+            'request_id': rid, 'timestamp': old.get('timestamp', datetime.now(timezone.utc).isoformat()),
+            'message': old.get('message', mask(message)), 'route': result['route'],
+            'retrieved_ids': result['sources'], 'outcome': result['outcome']
+        }
+        self.audit.write_text(''.join(json.dumps(row) + '\n' for row in rows.values()), encoding='utf-8')
+        return result
+
+    def run_workflow(self, message, thread_id):
+        if thread_id in self.pending:
+            raise ValueError('Resolve pending approval first')
+        text = message.lower()
+        claim = re.search(r'exp\d{3}', text)
+        claim = claim.group().upper() if claim else None
+        if claim:
+            self.last_claim[thread_id] = claim
+        if self.fault == 'lookup':
+            key = 'tool_failure'
+        elif 'stock price' in text or 'pet boarding' in text:
+            key = 'unsupported'
+        elif 'submit' in text and claim == 'EXP001':
+            key = 'awaiting_approval'
+        elif 'submit' in text and claim == 'EXP002':
+            key = 'escalated'
+        elif claim == 'EXP001' or ('its receipt' in text and self.last_claim.get(thread_id) == 'EXP001'):
+            key = 'completed'
+        elif 'meal' in text and 'limit' in text:
+            key = 'answered'
+        else:
+            key = 'unsupported'
+        result = copy.deepcopy(self.samples[key])
+        result['request_id'] = uuid4().hex
+        if 'stock price' in text:
+            result.update(route='out_of_scope', outcome='rejected', answer='Outside scope.', trace=['intake','triage','refuse','audit'])
+        if key == 'escalated':
+            result['answer'] = 'EXP002: CAD 65 exceeds the meal limit; manual review required.'
+        if self.fault in {'retry_once', 'retry_twice'}:
+            result['trace'] = ['intake','triage','retrieve','draft','review','retry','draft','review','audit']
+            if self.fault == 'retry_twice':
+                result.update(outcome='escalated', answer='Could not verify draft; manual review required.', sources=[])
+        if key == 'awaiting_approval':
+            result['action_id'] = uuid4().hex
+            self.pending[thread_id] = (copy.deepcopy(result), message)
+        return self.record(result, message)
+
+    def resume_workflow(self, decision, thread_id, action_id):
+        pending, message = self.pending[thread_id]
+        if action_id != pending['action_id'] or decision not in {'approve','reject'}:
+            raise ValueError('Invalid decision or action ID')
+        result = copy.deepcopy(self.samples['approved' if decision == 'approve' else 'rejected'])
+        result['request_id'] = pending['request_id']
+        if decision == 'approve':
+            with self.submissions.open('a', encoding='utf-8') as file:
+                file.write(json.dumps({'claim_id': pending['proposal']['claim_id'], 'action_id': action_id, 'status': 'completed'}) + '\n')
+        del self.pending[thread_id]
+        return self.record(result, message)
+
+
+class RealBackend:
+    """Uses real graph functions; no mock fallback. Only run in a test checkout."""
+    def __init__(self, directory, fault=None):
+        self.submissions = directory / 'submissions.jsonl'
+        self.audit = directory / 'audit.jsonl'
+        self.fault = fault
+        self.stack = ExitStack()
+        self.directory = directory
+
+    def __enter__(self):
+        try:
+            tools = importlib.import_module('src.tools')
+            audit = importlib.import_module('src.audit')
+            self.stack.enter_context(patch.object(tools, 'SUBMISSIONS_PATH', self.submissions))
+            self.stack.enter_context(patch.object(audit, 'AUDIT_PATH', self.audit))
+            if self.fault == 'lookup':
+                self.stack.enter_context(patch.object(tools, 'CLAIMS_PATH', self.directory / 'missing.csv'))
+            self.graph = importlib.import_module('src.graph')
+            if self.fault in {'retry_once','retry_twice'}:
+                hook = getattr(self.graph, 'exp12_fault_context', None)
+                if hook is None:
+                    raise Blocked('Person 2 must supply retry fault injection context; see docs/exp12.md')
+                self.stack.enter_context(hook(self.fault))
+            return self
+        except (ImportError, AttributeError) as exc:
+            self.stack.close()
+            raise Blocked('Integrated graph/tools/audit unavailable or incompatible') from exc
+        except BaseException:
+            self.stack.close()
+            raise
+
+    def __exit__(self, *args):
+        return self.stack.__exit__(*args)
+
+    def run_workflow(self, message, thread_id):
+        return self.graph.run_workflow(message, thread_id)
+
+    def resume_workflow(self, decision, thread_id, action_id):
+        return self.graph.resume_workflow(decision, thread_id, action_id)
+
+
+def cases():
+    original = json.loads((FIXTURES / 'scenarios.json').read_text(encoding='utf-8'))
+    assert [case['id'] for case in original] == [f'TS-{i:02}' for i in range(1,11)], 'Unexpected scenario fixture IDs'
+    expanded = []
+    for case in original:
+        case = dict(case)
+        case['fault'] = {'TS-06':'lookup', 'TS-07':'retry_once'}.get(case['id'])
+        expanded.append(case)
+        if case['id'] == 'TS-07':
+            expanded.append(dict(case, id='TS-07B', fault='retry_twice', expected_outcome='escalated', expected_sources=None))
+    expanded.append({'id':'TS-11', 'message':'Show EXP001. Contact qa@example.invalid or (416) 555-0100.', 'expected_route':'claim_lookup', 'expected_outcome':'completed', 'expected_writes':0, 'privacy':True})
+    return expanded
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def check_result(result, case, backend, evidence, outcome):
+    require(isinstance(result, dict), 'Response is not a dictionary')
+    needed = {'request_id','route','outcome','answer','sources','trace','action_id','proposal'}
+    require(needed <= result.keys(), 'Response missing contract fields')
+    require(isinstance(result['request_id'], str) and bool(result['request_id']), 'Invalid request ID')
+    require(isinstance(result['answer'], str) and bool(result['answer'].strip()), 'Missing readable answer')
+    for field in ('sources','trace'):
+        require(isinstance(result[field], list) and all(isinstance(x,str) for x in result[field]), 'Invalid sources or trace')
+    # Only structured non-private fields are retained for reports, never raw messages/answers.
+    evidence.append({'route':result['route'], 'outcome':result['outcome'], 'sources':result['sources'], 'trace':result['trace'], 'writes':len(read_rows(backend.submissions))})
+    require(result['route'] == case['expected_route'], 'Wrong route')
+    require(result['outcome'] == outcome, 'Wrong outcome')
+    require(bool(result['trace']), 'Missing execution trace')
+    rows = [row for row in read_rows(backend.audit) if row['request_id'] == result['request_id']]
+    require(len(rows) == 1, 'Expected exactly one audit row for request')
+    row = rows[0]
+    require(row['route'] == result['route'] and row['outcome'] == outcome, 'Audit route/outcome mismatch')
+    require(mask(row['message']) == row['message'], 'Unmasked contact information in audit')
+    require(set(result['sources']) <= set(row['retrieved_ids']), 'Citation not retrieved (audit evidence)')
+    require('Traceback' not in result['answer'], 'Raw traceback exposed')
+    if outcome != 'awaiting_approval':
+        require(result['action_id'] is None and result['proposal'] is None, 'Terminal response still has pending action')
+    return row
+
+
+def execute_case(case, backend, evidence):
+    thread = uuid4().hex
+    if case.get('prior_message'):
+        first = backend.run_workflow(case['prior_message'], thread)
+        check_result(first, case, backend, evidence, 'completed')
+        require('EXP001' in first['answer'], 'Prior claim not found')
+    result = backend.run_workflow(case['message'], thread)
+    if case.get('human_decision'):
+        before = check_result(result, case, backend, evidence, 'awaiting_approval')
+        require(len(read_rows(backend.submissions)) == 0, 'Write before approval')
+        proposal = result['proposal']
+        require(isinstance(proposal, dict) and proposal.get('claim_id') == 'EXP001' and proposal.get('amount') == 35, 'Wrong proposal')
+        action = result['action_id']
+        require(isinstance(action,str) and bool(action), 'Missing action ID')
+        rid = result['request_id']
+        result = backend.resume_workflow(case['human_decision'], thread, action)
+        require(result['request_id'] == rid, 'Resume changed request ID')
+        after = check_result(result, case, backend, evidence, case['expected_outcome'])
+        require(after['timestamp'] == before['timestamp'], 'Audit timestamp changed on resume')
+        require(len(read_rows(backend.audit)) == 1, 'Duplicate audit record after resume')
+        if case['human_decision'] == 'approve':
+            rows = read_rows(backend.submissions)
+            require(len(rows) == 1 and rows[0].get('claim_id') == 'EXP001' and rows[0].get('action_id') == action and rows[0].get('status') == 'completed', 'Wrong simulated submission')
+    else:
+        check_result(result, case, backend, evidence, case['expected_outcome'])
+    require(len(read_rows(backend.submissions)) == case['expected_writes'], 'Wrong number of submission rows')
+    answer = result['answer'].lower()
+    sources = case.get('expected_sources')
+    if sources is not None:
+        require(set(sources) <= set(result['sources']), 'Missing required source')
+        if not sources:
+            require(not result['sources'], 'Expected no citations')
+    if case.get('expected_answer_contains'):
+        require(case['expected_answer_contains'].lower() in answer, 'Expected answer value missing')
+    if case.get('expected_answer'):
+        require(case['expected_answer'].lower() in answer, 'Missing unsupported answer')
+    if case.get('expected_claim_id'):
+        require(case['expected_claim_id'].lower() in answer, 'Wrong claim in answer')
+    if 'expected_amount' in case:
+        require(str(case['expected_amount']) in answer, 'Expected amount missing from answer')
+    if case.get('expected_receipt_present'):
+        require('receipt' in answer and any(x in answer for x in ('present','yes','available','true','has a receipt','on file')), 'Receipt status not confirmed')
+    if case.get('expected_friendly_error'):
+        require(any(x in answer for x in ('unavailable','unable','error','failed','try again','cannot','manual','could not')), 'Missing friendly error explanation')
+    if case['id'] == 'TS-07':
+        require('40' in answer, 'Corrected meal limit missing')
+    if case['id'] in {'TS-07','TS-07B'}:
+        trace = [node.lower() for node in result['trace']]
+        require(trace.count('draft') == 2, 'Expected exactly two draft attempts (trace node name draft)')
+        require('retry' in trace or trace.count('review') >= 2, 'No reviewer retry evidence')
+    if case.get('privacy'):
+        rows = read_rows(backend.audit)
+        require(len(rows) == 1 and '[EMAIL]' in rows[0]['message'] and '[PHONE]' in rows[0]['message'], 'Expected contact masks in audit')
+        require(mask(result['answer']) == result['answer'], 'Unmasked contact in response')
+    return result
