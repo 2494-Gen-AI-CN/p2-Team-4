@@ -13,8 +13,8 @@ export AWS_PROFILE=rag-course AWS_REGION=us-east-1 PYTHONUTF8=1
 ```
 
 AWS settings are read only from `AWS_PROFILE` / `AWS_REGION`, through the boto3 default
-chain. No credentials go in code. langchain-aws 1.10.0 requires `boto3>=1.43.64`, and boto3
-comes in transitively, so this file does not pin it.
+chain. No credentials go in code. langchain-aws 1.10.0 requires `boto3>=1.43.64`, so
+`requirements.txt` pins `boto3==1.44.18` to keep the shared dependency aligned across branches.
 
 The Bedrock client uses adaptive retries with 5 total attempts, which back off on `ThrottlingException`. Retries can't get past a quota of 0.
 
