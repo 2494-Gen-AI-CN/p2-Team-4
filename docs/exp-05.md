@@ -219,3 +219,8 @@ Final commands and actual results after all code changes:
 - `.\.venv\Scripts\python.exe -m mypy src --strict` — exit 0; Success: no issues found in 4 source files.
 - `.\.venv\Scripts\python.exe -m pip check` — exit 0; No broken requirements found.
 - `git diff --check` — exit 0; no whitespace errors.
+
+
+## Follow-up audit fixes
+
+Reject additional noncanonical current IDs before stale-context fallback and validate malformed checkpoint shapes with sanitized escalation. All 154 offline EXP-05 cases pass; no live AWS calls were made. AI self-review: PASS for offline scope, pending human review.
