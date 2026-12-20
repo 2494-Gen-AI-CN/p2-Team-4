@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+runtime/
+chroma_db/
+chroma_store/
+chroma_data/
+.env
+.env.*
+!.env.example
+.aws/
+credentials
+credentials.json
