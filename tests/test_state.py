@@ -162,3 +162,11 @@ def test_cross_thread_does_not_read_even_corrupted_history():
     old["messages"] = [None]
     fresh = new_request_state("B", "Meal limit?", old)
     assert fresh["messages"] == [{"role": "user", "content": "Meal limit?"}]
+
+
+@pytest.mark.parametrize("previous", [{}, "qa@example.invalid", {"thread_id": "A"}])
+def test_malformed_checkpoint_shape_has_fixed_history_error(previous):
+    from src.state import InvalidHistoryError
+
+    with pytest.raises(InvalidHistoryError, match="^Invalid conversation history$"):
+        new_request_state("A", "its receipt", previous)

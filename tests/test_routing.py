@@ -172,12 +172,16 @@ def test_real_compiled_graph_and_actual_stream_trace():
         "refusal",
     } <= set(topology.nodes)
     assert not any(edge.target == "action" for edge in topology.edges)
-    events = list(
-        compiled.stream(new_request_state("A", "Meal limit?"), stream_mode="updates")
-    )
+    initial = new_request_state("A", "Meal limit?")
+    events = list(compiled.stream(initial, stream_mode="updates"))
     actual = [name for event in events for name in event]
     assert actual == ["intake", "retrieval", "draft", "review", "audit"]
     assert events[-1]["audit"]["trace"] == actual
+    assert all(
+        update["request_id"] == initial["request_id"]
+        for event in events
+        for update in event.values()
+    )
 
 
 def test_policy_supported_and_category_filter():
@@ -884,3 +888,63 @@ def test_unknown_claim_category_cannot_have_empty_mandatory_policy_set():
     result = WorkflowNodes(h.adapters()).retrieval(state)
     assert result["outcome"] == "escalated"
     assert h.count("generate") == h.count("approval") == h.count("submit") == 0
+
+
+def test_unrepresentable_claim_age_escalates_without_traceback():
+    h = Harness("claim_lookup")
+    h.claim["days_since_expense"] = 10**5000
+    result = h.run("Show EXP001")
+    assert_public(result, "claim_lookup", "escalated")
+    assert h.logs[0]["facts"] == {} and h.count("submit") == 0
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "What about EXPA02 and its receipt?",
+        "What about expabc and its receipt?",
+        "What about abc002 and its receipt?",
+    ],
+)
+def test_noncanonical_reference_cannot_dispatch_lookup_in_graph(message):
+    h = Harness("claim_lookup")
+    old = new_request_state("A", "Show EXP001")
+    old["claim_id"] = "EXP001"
+    result = h.run(message, previous_state=old)
+    assert_public(result, None, "escalated")
+    assert result["trace"] == ["intake", "audit"]
+    assert h.count("classifier") == h.count("lookup") == h.count("submit") == 0
+
+
+def test_two_existing_claim_histories_stay_separate():
+    memory = ThreadMemory()
+    a, b = Harness("claim_lookup", "EXP001"), Harness("claim_lookup", "EXP003")
+    run_workflow("Show EXP001", "A", adapters=a.adapters(), memory=memory)
+    run_workflow("Show EXP003", "B", adapters=b.adapters(), memory=memory)
+    first = run_workflow(
+        "What about its receipt?", "A", adapters=a.adapters(), memory=memory
+    )
+    second = run_workflow(
+        "What about its receipt?", "B", adapters=b.adapters(), memory=memory
+    )
+    assert first["outcome"] == second["outcome"] == "completed"
+    assert "EXP001: CAD 35;" in first["answer"]
+    assert "EXP003: CAD 180;" in second["answer"]
+    assert "EXP003" not in json.dumps(a.args("classifier", 1))
+    assert "EXP001" not in json.dumps(b.args("classifier", 1))
+    assert a.count("submit") == b.count("submit") == 0
+
+
+@pytest.mark.parametrize(
+    "route,message,outcome",
+    [
+        ("policy_question", "Meal limit?", "answered"),
+        ("reimbursement_request", "Submit EXP001", "escalated"),
+    ],
+)
+def test_fixed_refusal_cannot_be_presented_as_supported(route, message, outcome):
+    h = Harness(route)
+    h.answers[0].update(answer="I do not know", supported=True, sources=["POL-001"])
+    result = h.run(message)
+    assert result["outcome"] == outcome and result["sources"] == []
+    assert h.count("reviewer") == h.count("approval") == h.count("submit") == 0

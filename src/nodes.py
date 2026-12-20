@@ -96,17 +96,17 @@ class _Claim(_StrictModel):
     receipt_present: bool
     days_since_expense: Annotated[int, Field(ge=0)]
 
-    @field_validator("amount", mode="before")
+    @field_validator("amount", "days_since_expense", mode="before")
     @classmethod
-    def numeric_amount(cls, value: object) -> object:
+    def representable_number(cls, value: object) -> object:
         if type(value) not in (int, float):
-            raise ValueError("Amount must be an int or float")
+            raise ValueError("Claim numeric fields must be int or float")
         # Respect Python's numeric serialization limit without rounding an
         # oversized integer through float or disabling the interpreter guard.
         try:
             str(value)
         except ValueError:
-            raise ValueError("Amount cannot be represented safely") from None
+            raise ValueError("Claim number cannot be represented safely") from None
         return value
 
 
@@ -387,7 +387,9 @@ class WorkflowNodes:
             )
             if not answer.answer.strip():
                 raise BoundaryError("Answer generation returned an empty answer.")
-            if not answer.supported:
+            # The fixed refusal is a protocol sentinel, never a supported
+            # recommendation, even if the worker supplies contradictory flags.
+            if not answer.supported or answer.answer.strip() == UNSUPPORTED:
                 if state["route"] != "policy_question":
                     raise BoundaryError(
                         "The reimbursement recommendation is unsupported."
