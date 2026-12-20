@@ -186,6 +186,33 @@ def test_unsupported_with_stray_sources_returns_exact_refusal():
     assert result == REFUSAL
 
 
+@pytest.mark.parametrize(
+    ("answer", "sources", "supported"),
+    [
+        ("I do not know", ["POL-001"], True),
+        ("I don't know.", ["POL-001"], True),
+        ("I do not know", [], True),
+        ("I do not know.", [], False),
+        ("  i DO NOT know ", ["POL-001"], True),
+    ],
+    ids=["supported_with_sources", "dont_with_period", "supported_no_sources",
+         "trailing_period", "case_and_spacing"],
+)  # fmt: skip
+def test_refusal_variants_return_exact_refusal(answer, sources, supported):
+    output = {"answer": answer, "sources": sources, "supported": supported}
+    result, _ = run_case("valid_policy", mock_output=output)
+    assert_contract(result)
+    assert result == REFUSAL
+
+
+def test_answer_that_only_starts_with_i_do_not_know_is_not_a_refusal():
+    output = {"answer": "I do not know the hotel rate, but meals are CAD 40.",
+              "sources": ["POL-001"], "supported": True}  # fmt: skip
+    result, _ = run_case("valid_policy", mock_output=output)
+    assert result["supported"] is True
+    assert result["sources"] == ["POL-001"]
+
+
 def test_duplicate_sources_are_deduped_in_order():
     docs = deepcopy(CASES["revision"]["documents"])
     output = {"answer": "See POL-003 and POL-001.",
@@ -261,6 +288,47 @@ def test_pii_never_reaches_the_prompt():
     assert phone not in fake.prompt
     assert fake.prompt.count("[EMAIL]") == 2
     assert fake.prompt.count("[PHONE]") == 2
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        {"notes": {"contact": "jordan.sample@example.com", "phone": "416-555-0199"}},
+        {"notes": ["jordan.sample@example.com", {"phone": "416-555-0199"}]},
+        {"notes": ("jordan.sample@example.com", "416-555-0199")},
+    ],
+    ids=["nested_dict", "nested_list", "nested_tuple"],
+)
+def test_nested_fact_pii_never_reaches_the_prompt(note):
+    fake = FakeModel(CASES["record_only"]["mock_output"])
+    facts = {**CASES["record_only"]["facts"], **note}
+    generate_answer("Show EXP001", [], facts, "", model=fake.runnable,
+                    mask=stand_in_mask)  # fmt: skip
+    assert "jordan.sample@example.com" not in fake.prompt
+    assert "416-555-0199" not in fake.prompt
+    assert "[EMAIL]" in fake.prompt
+    assert "[PHONE]" in fake.prompt
+
+
+def test_non_string_facts_are_unchanged_by_masking():
+    seen: list[str] = []
+
+    def recording_mask(text: str) -> str:
+        seen.append(text)
+        return text
+
+    fake = FakeModel(CASES["record_only"]["mock_output"])
+    facts = {"amount": 35, "receipt_present": True, "extra": None,
+             "nested": {"days": 5, "flags": [False, 1.5]}}  # fmt: skip
+    generate_answer("Show EXP001", [], facts, "", model=fake.runnable,
+                    mask=recording_mask)  # fmt: skip
+    record_facts = block(fake.prompt, "record_facts")
+    assert "amount: 35" in record_facts
+    assert "receipt_present: True" in record_facts
+    assert "extra: None" in record_facts
+    assert "nested: {'days': 5, 'flags': [False, 1.5]}" in record_facts
+    # Only the request, the feedback and the returned answer are strings.
+    assert seen == ["Show EXP001", "", CASES["record_only"]["mock_output"]["answer"]]
 
 
 def test_answer_text_is_masked():

@@ -47,8 +47,10 @@ result = generate_answer(
 
 ## Masking
 
-- The mask is applied to the request, the feedback, every `str` value in facts, each
-  document's content, and the returned answer text.
+- The mask is applied to the request, the feedback, every string in facts at any depth,
+  each document's content, and the returned answer text. Fact values that are dicts, lists
+  or tuples are walked recursively, so `{"notes": {"contact": "..."}}` is masked too. Other
+  scalars (numbers, booleans, `None`) are left unchanged, and dict keys are not masked.
 - The default mask is `src.privacy.mask_pii` (EXP-05), imported lazily at call time. If it
   can't be imported, `MaskUnavailableError` is raised and nothing is sent. There is no
   unmasked fallback, and no second masking implementation lives in `src/`.
@@ -72,10 +74,17 @@ result = generate_answer(
    and mask are not called.
 2. Output that doesn't match the schema (wrong types, missing or extra keys, no tool call)
    raises `WorkerOutputError`.
-3. `supported=False` always returns exactly
+3. Right after parsing, before any citation check, the answer is normalized: casefolded,
+   whitespace collapsed, trailing punctuation stripped, and "don't" turned into "do not".
+   If the result is "i do not know", the function returns exactly
+   `{"answer": "I do not know", "sources": [], "supported": False}`, whatever `supported`
+   and `sources` the model gave. So "I don't know.", "  i DO NOT know " and
+   `{"answer": "I do not know", "sources": ["POL-001"], "supported": true}` all become the
+   canonical refusal. An answer that only starts with "I do not know" is not a refusal.
+4. `supported=False` always returns exactly
    `{"answer": "I do not know", "sources": [], "supported": False}`, whatever else the model
    wrote.
-4. For `supported=True`:
+5. For `supported=True`:
    - A blank answer raises `WorkerOutputError`.
    - Sources are deduped, keeping their order.
    - Each source must be a supplied document ID; otherwise `CitationError`.

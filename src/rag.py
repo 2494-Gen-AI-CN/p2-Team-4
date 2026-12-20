@@ -9,6 +9,7 @@ variables, and the Bedrock client is built only when no model is injected.
 
 import os
 import re
+import string
 from collections.abc import Callable, Mapping
 from typing import Annotated, Any
 
@@ -141,6 +142,26 @@ def _apply_mask(mask: Callable[[str], str], text: str) -> str:
     return masked
 
 
+def _mask_value(mask: Callable[[str], str], value: object) -> object:
+    """Mask strings at any depth; walk dicts, lists and tuples; keep other scalars."""
+    if isinstance(value, str):
+        return _apply_mask(mask, value)
+    if isinstance(value, dict):
+        return {key: _mask_value(mask, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_value(mask, item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_mask_value(mask, item) for item in value)
+    return value
+
+
+def _is_refusal(answer: str) -> bool:
+    """True for "I do not know" up to case, spacing, trailing punctuation and "don't"."""
+    text = " ".join(answer.casefold().replace("\u2019", "'").split())
+    text = text.rstrip(string.punctuation).rstrip()
+    return text.replace("don't", "do not") == "i do not know"
+
+
 def _parse(raw: object) -> WorkerOutput:
     if isinstance(raw, BaseModel):
         raw = raw.model_dump()
@@ -179,10 +200,7 @@ def generate_answer(
     masked_docs: list[Mapping[str, str]] = [
         {**doc, "content": _apply_mask(mask, doc["content"])} for doc in documents
     ]
-    masked_facts = {
-        key: _apply_mask(mask, value) if isinstance(value, str) else value
-        for key, value in facts.items()
-    }
+    masked_facts = {key: _mask_value(mask, value) for key, value in facts.items()}
     prompt = WORKER_PROMPT.invoke(
         {
             "request": format_request(_apply_mask(mask, request)),
@@ -202,6 +220,9 @@ def generate_answer(
     except Exception as exc:
         raise WorkerError("Answer generation failed at the model provider.") from exc
     output = _parse(raw)
+    # A refusal is canonical whatever supported/sources the model attached to it.
+    if _is_refusal(output.answer):
+        return _refusal()
 
     if not output.supported:
         return _refusal()
