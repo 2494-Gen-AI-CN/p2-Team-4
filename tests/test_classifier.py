@@ -392,3 +392,27 @@ def test_configured_client_created_only_on_invocation(monkeypatch):
     result = classify_request("Show EXP001", "A", classifier=adapter)
     assert result["route"] == "claim_lookup"
     assert calls == [{"profile_name": "test-profile", "region_name": "ca-central-1"}]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "What about EXPA02 and its receipt?",
+        "What about expabc and its receipt?",
+        "What about abc002 and its receipt?",
+    ],
+)
+def test_noncanonical_current_reference_cannot_reuse_old_claim(message):
+    fake = FakeClassifier({"route": "claim_lookup", "claim_id": "EXP001"})
+    result = classify_request(message, "A", prior_state(), fake)
+    assert_escalated(result)
+    assert fake.messages is None
+
+
+@pytest.mark.parametrize("previous", [{}, "qa@example.invalid", {"thread_id": "A"}])
+def test_malformed_prior_context_is_a_sanitized_escalation(previous):
+    fake = FakeClassifier({"route": "claim_lookup", "claim_id": "EXP001"})
+    result = classify_request("What about its receipt?", "A", previous, fake)
+    assert_escalated(result)
+    assert fake.messages is None
+    assert "example.invalid" not in json.dumps(result)

@@ -107,11 +107,18 @@ def new_request_state(
         raise ValueError("A nonempty thread identifier is required")
     history: list[Message] = []
     claim_id = None
-    if previous_state is not None and previous_state["thread_id"] == thread_id:
-        history = masked_history(previous_state["messages"])
-        old_id = previous_state["claim_id"]
-        if valid_claim_id(old_id):
-            claim_id = old_id
+    if previous_state is not None:
+        if (
+            not isinstance(previous_state, dict)
+            or not isinstance(previous_state.get("thread_id"), str)
+            or not previous_state["thread_id"].strip()
+        ):
+            raise InvalidHistoryError("Invalid conversation history")
+        if previous_state["thread_id"] == thread_id:
+            history = masked_history(previous_state.get("messages"))
+            old_id = previous_state.get("claim_id")
+            if valid_claim_id(old_id):
+                claim_id = old_id
     masked = mask_pii(message)
     history.append({"role": "user", "content": masked})
     return CaseState(

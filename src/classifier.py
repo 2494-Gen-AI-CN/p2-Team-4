@@ -34,8 +34,12 @@ _ID_TOKEN = re.compile(
     re.I,
 )
 _ALPHABETIC_ID = re.compile(r"\b(?i:exp)(?=[A-Za-z]*[A-Z])[A-Za-z]+\b")
-_NAMED_ID = re.compile(r"\bclaim(?:\s+id)?\s+((?i:exp)[A-Za-z]+)\b", re.I)
-_OTHER_ID = re.compile(r"\b[A-Z]{3}[0-9]+\b")
+_ALPHANUMERIC_ID = re.compile(r"\bEXP(?=\w*\d)[\w-]+", re.I)
+_NAMED_ID = re.compile(
+    r"\b(?:claim(?:\s+id)?|show|look up|lookup|submit|what about)\s+(EXP[A-Za-z]+)\b",
+    re.I,
+)
+_OTHER_ID = re.compile(r"\b[A-Z]{3}[0-9]+\b", re.I)
 _FOLLOW_UP = re.compile(
     r"\b(?:its\s+(?:receipt|amount|status|category|age|eligibility|details)|"
     r"this claim|that claim|same claim|previous claim)\b|"
@@ -194,7 +198,12 @@ def classify_request(
         for token in _ALPHABETIC_ID.findall(text) + _NAMED_ID.findall(text)
         if token.lower() not in ("expense", "expenses")
     ]
-    tokens = _ID_TOKEN.findall(text) + alphabetic_tokens + _OTHER_ID.findall(text)
+    tokens = (
+        _ID_TOKEN.findall(text)
+        + alphabetic_tokens
+        + _ALPHANUMERIC_ID.findall(text)
+        + _OTHER_ID.findall(text)
+    )
     if any(not valid_claim_id(token) for token in tokens):
         return _escalate(state)
     ids = set(tokens)
