@@ -224,3 +224,47 @@ Final commands and actual results after all code changes:
 ## Follow-up audit fixes
 
 Reject additional noncanonical current IDs before stale-context fallback and validate malformed checkpoint shapes with sanitized escalation. All 154 offline EXP-05 cases pass; no live AWS calls were made. AI self-review: PASS for offline scope, pending human review.
+
+## Badr review corrections (2026-12-22)
+
+Local corrections responding to PR #13's five inline review comments:
+
+- Pin `boto3==1.44.18` to align with Person 1's `langchain-aws==1.10.0`
+  dependency requirement. No packages were installed during this correction;
+  the approved environment still contains boto3 1.42.14, so installation with
+  the new pin has not been verified. A passing `pip check` describes only that
+  existing environment.
+- Send only `type`, `properties`, and `required` at the top level of the Nova
+  tool input schema, as required by the
+  [Nova tool definition documentation](https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html).
+  Keep strict local Pydantic validation, including rejection of extra fields.
+- Normalize valid case-insensitive user claim references to canonical uppercase
+  IDs before comparing references. Model outputs, stored IDs and state validation
+  remain canonical. This supersedes the earlier conservative rejection of valid
+  lowercase user references; malformed IDs, different IDs and model disagreement
+  still escalate.
+- Treat `CAD40` and ordinary expense/expiry vocabulary as policy text rather than
+  malformed claim IDs. These requests now reach the injected classifier; their
+  live model classification quality has not been verified.
+- Allow a trailing `please` in the bounded submission grammar and same-thread
+  `submit it please` follow-ups. Questions, negations, compound actions and
+  missing/cross-thread context still cannot authorize a submission. Triage only
+  classifies intent and never grants approval or performs a write.
+- Configure bounded SDK standard retries with three total attempts, retaining
+  five-second connection and 30-second read timeouts. The offline client-factory
+  test checks the supplied configuration; actual SDK retry timing, recovery from
+  throttling and live service access have not been exercised.
+
+Verification using the existing Python 3.12.10 environment:
+
+- Classifier tests: 133 passed.
+- Full EXP-05 suite: 189 passed (154 previously, 35 net additional cases).
+- Ruff lint and format checks passed; seven Python files formatted.
+- Strict mypy passed for four source files.
+- Installed-environment `pip check` passed; `git diff --check` passed.
+
+Offline verification used no live AWS requests or package installation. Publication
+of these corrections is separately user-authorized; no review-thread replies or
+automatic thread resolutions are included. Follow-up propagation
+to EXP-06/07/08 dependency pins and the EXP-07 reviewer wire schema remains
+separate from this EXP-05 change; their existing local work is preserved.

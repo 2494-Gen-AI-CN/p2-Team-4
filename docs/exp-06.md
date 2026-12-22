@@ -421,3 +421,13 @@ Final review verification on Python 3.12.10: **286 passed, 0 failed, 0 skipped**
 | `.\.venv\Scripts\python.exe -m mypy src --strict` | Success: no issues found in 6 source files |
 | `.\.venv\Scripts\python.exe -m pip check` | No broken requirements found. |
 | `git diff --check` | Passed; Windows LF/CRLF advisory only |
+# Badr review follow-up (2026-12-22)
+
+Merged the latest EXP-05 corrections and retained `boto3==1.44.18` alongside
+`langgraph==1.3.5`. Category-specific policy questions now combine validated
+filtered evidence with the top unfiltered results, deduplicated by chunk identity.
+This preserves general receipt, deadline and approval evidence. A broken filter,
+conflicting chunk or failed general search still escalates before generation.
+Regression tests cover taxi deadlines, hotel receipts, duplicate chunks and
+unfiltered provider failures. The full offline suite passes 341 tests. No live
+AWS or real retrieval ranking is verified by these fake-adapter tests.
