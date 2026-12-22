@@ -395,6 +395,90 @@ def test_parser_failure_inside_chain_is_output_error(error):
     assert info.value.__cause__ is error
 
 
+# Default model request (real ChatBedrockConverse, fake Bedrock client)
+
+
+class FakeBedrockClient:
+    """Records converse() requests and returns one canned response; no network."""
+
+    meta = types.SimpleNamespace(region_name="us-east-1")
+
+    def __init__(self, tool_input: dict | None) -> None:
+        self.tool_input = tool_input
+        self.requests: list[dict] = []
+
+    def converse(self, **request):
+        self.requests.append(deepcopy(request))
+        if self.tool_input is None:
+            content = {"text": "CAD 40 per meal."}
+        else:
+            content = {
+                "toolUse": {
+                    "toolUseId": "tool-1",
+                    "name": "WorkerOutput",
+                    "input": deepcopy(self.tool_input),
+                }
+            }
+        return {
+            "output": {"message": {"role": "assistant", "content": [content]}},
+            "stopReason": "end_turn" if self.tool_input is None else "tool_use",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 1},
+        }
+
+
+def default_model_call(monkeypatch, tool_input: dict | None):
+    """Return the fake client and a call that builds the real default model."""
+    client = FakeBedrockClient(tool_input)
+    monkeypatch.setattr(
+        "langchain_aws.chat_models.bedrock_converse.create_aws_client",
+        lambda **kwargs: client,
+    )
+    case = CASES["valid_policy"]
+    return client, lambda: generate_answer(
+        case["request"],
+        case["documents"],
+        case["facts"],
+        case["feedback"],
+        mask=stand_in_mask,
+    )
+
+
+def test_default_model_sends_only_nova_supported_schema_keys(monkeypatch):
+    output = CASES["valid_policy"]["mock_output"]
+    client, call = default_model_call(monkeypatch, output)
+    result = call()
+    assert_contract(result)
+    assert result == output
+
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert request["modelId"] == "amazon.nova-lite-v1:0"
+    (tool,) = request["toolConfig"]["tools"]
+    schema = tool["toolSpec"]["inputSchema"]["json"]
+    assert set(schema) == {"type", "properties", "required"}
+    assert schema["type"] == "object"
+    assert set(schema["properties"]) == {"answer", "sources", "supported"}
+    assert set(schema["required"]) == {"answer", "sources", "supported"}
+
+
+@pytest.mark.parametrize(
+    "tool_input",
+    [
+        {"answer": "CAD 40", "sources": ["POL-001"], "supported": True, "extra": 1},
+        {"answer": "CAD 40", "sources": ["POL-001"]},
+        {"answer": "CAD 40", "sources": ["POL-001"], "supported": "true"},
+        None,
+    ],
+    ids=["extra_key", "missing_key", "string_bool", "no_tool_call"],
+)
+def test_default_model_output_is_still_strictly_validated(monkeypatch, tool_input):
+    client, call = default_model_call(monkeypatch, tool_input)
+    with pytest.raises(WorkerOutputError):
+        call()
+    assert len(client.requests) == 1
+
+
 # Prompt structure
 
 

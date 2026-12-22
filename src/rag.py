@@ -17,6 +17,7 @@ from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
 from langchain_core.exceptions import OutputParserException
 from langchain_core.runnables import Runnable
+from langchain_core.utils.function_calling import convert_to_openai_function
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.prompts import (
@@ -29,6 +30,9 @@ from src.prompts import (
 
 MODEL_ID = "amazon.nova-lite-v1:0"
 BEDROCK_RETRY_CONFIG = Config(retries={"mode": "adaptive", "total_max_attempts": 5})
+# Nova supports only these top-level fields in a tool inputSchema:
+# https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html
+NOVA_SCHEMA_KEYS = ("type", "properties", "required")
 UNSUPPORTED_ANSWER = "I do not know"
 CATEGORIES = ("meal", "hotel", "transport", "general", "approval", "prohibited")
 DOCUMENT_KEYS = frozenset({"id", "chunk_id", "category", "content"})
@@ -79,6 +83,16 @@ def _refusal() -> dict[str, Any]:
     return {"answer": UNSUPPORTED_ANSWER, "sources": [], "supported": False}
 
 
+def _worker_tool() -> dict[str, Any]:
+    """WorkerOutput as a tool definition with only Nova-supported schema fields.
+
+    This drops additionalProperties from the request; _parse still rejects extra keys.
+    """
+    tool = convert_to_openai_function(WorkerOutput)
+    schema = tool["parameters"]
+    return {**tool, "parameters": {key: schema[key] for key in NOVA_SCHEMA_KEYS}}
+
+
 def _default_model() -> Runnable:
     """Nova Lite with structured output; building it performs no network call."""
     llm = ChatBedrockConverse(
@@ -88,7 +102,7 @@ def _default_model() -> Runnable:
         credentials_profile_name=os.environ.get("AWS_PROFILE"),
         config=BEDROCK_RETRY_CONFIG,
     )
-    return llm.with_structured_output(WorkerOutput)
+    return llm.with_structured_output(_worker_tool())
 
 
 def _default_mask() -> Callable[[str], str]:

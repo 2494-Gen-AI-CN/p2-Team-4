@@ -34,8 +34,12 @@ result = generate_answer(
 - Keyword-only `model=` replaces the whole structured runnable (prompt value in, structured
   output out). Keyword-only `mask=` replaces the PII mask. Both exist for injection in tests.
 - The default model is `ChatBedrockConverse("amazon.nova-lite-v1:0", temperature=0)` with
-  `.with_structured_output(WorkerOutput)`. It uses adaptive retries with 5 total attempts.
-  It is built only when `model` is not passed.
+  structured output. It uses adaptive retries with 5 total attempts. It is built only when
+  `model` is not passed.
+- The tool schema sent to Bedrock is `WorkerOutput` cut down to the top-level fields Nova
+  [supports](https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html):
+  `type`, `properties` and `required`. `additionalProperties` is not sent; Python still
+  rejects extra keys by validating the output against `WorkerOutput`.
 
 ## Input checks (TypeError / ValueError)
 
