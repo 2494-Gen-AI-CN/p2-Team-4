@@ -1,34 +1,40 @@
 # EXP-11 — Audit logging and privacy
 
-## Setup and usage
-Run from the repository root with Python 3.12. Standard library only. The two shared test fixtures (`tests/fixtures/audit_states.json`, `tests/fixtures/privacy_cases.json`) come from the original data pack. `sample_log.jsonl` is the existing illustrative sample; it is not evidence of an integrated run.
+## Usage and graph integration
+
+From the project root, use Python 3.12. The logger uses the standard library and picks up the shared EXP-05 privacy helper when available.
+
+`src.audit.write_log(state, *, log_path=None, mask=None)` returns `None` on success. Supply the internal graph state with `request_id`, `masked_message`, `route`, `documents` (a list of dictionaries containing `id`) and `outcome`. Each line in `runtime/audit.jsonl` contains exactly six fields: `timestamp`, `request_id`, `message`, `route`, `retrieved_ids` and `outcome`. The timestamp is UTC. Document IDs come from retrieved documents in first-seen order. Document contents, prompts and extra state fields stay out of the file.
+
+Person 2 can pass `src.audit.write_log` directly as the existing `WorkflowAdapters.write_log` callback. The EXP-08 `WorkflowNodes.audit_pending` and `WorkflowNodes.audit` methods already send internal state and expect `None`. Keep the same request ID and route across resume. The graph remains responsible for masking before model calls and handling audit errors. An audit failure after submission requires checking the original action before any further submission. The log cannot authorize a payment or confirm an approval by itself.
+
+## Concurrency and record updates
+
+`AUDIT_WRITE_LOCK` is a module-level `threading.Lock` dedicated to the audit file. The logger validates and masks the incoming data before entering the lock. Inside the lock it reads the latest file, validates existing rows and transitions, updates the record by request ID, and saves the file. A return or exception releases the lock automatically.
+
+All threads using this logger in one Python process share the lock, including Streamlit sessions. The lock also serializes calls targeting different test paths. Independent processes and external file editors do not share it. Use a single writer process for this demo.
+
+- A new request gets one record. When a request moves from `awaiting_approval` to a terminal outcome, the logger keeps the original UTC timestamp and masked message, merges unique document IDs and updates the outcome in the same row.
+- Once a request has a terminal outcome, a duplicate of that outcome or a stale pending update leaves the row intact. Conflicting terminal outcomes and changes of route raise `AuditDataError`.
+- A classification failure may have `route=None` only with `outcome="escalated"`. The logger writes JSON `null` and accepts that same combination when reading the log. An explicit `out_of_scope` rejection remains a separate route. Unknown routes, wrong types and other null-route combinations raise `AuditDataError`.
+
+The logger stages the entire JSONL file in the same directory, flushes and syncs it, then uses `os.replace`. If writing, syncing or replacing fails, the previous file remains available and the temporary file is cleaned up. Storage errors surface as `AuditIOError`. Atomic replacement protects file completeness. The lock prevents a concurrent caller from overwriting newer records with an older copy.
+
+## Privacy and existing logs
+
+An optional `mask=` callback can provide additional masking. Its output always goes through the logger's own checks before persistence. The logger uses `src.privacy.mask_pii` when installed and retains the EXP-10 defensive email and North American phone patterns for standalone use. They handle Unicode horizontal whitespace around separators. The audit-specific rules also redact common credential assignments, access key patterns and bearer tokens. This coverage is limited to recognized formats. Keep identifiers stable and free of sensitive data.
+
+A masking exception or invalid return value raises a sanitized `AuditDataError` before saving. Every existing message must also pass the current masking rules. If an older message would now be redacted, the logger stops with an error and leaves the original file intact. The old file may still contain sensitive information. The logger performs no automatic migration.
+
+To recover, pause writers and keep the original private. Review a separate restricted copy locally, apply the stronger masking to affected messages, and verify record counts, unique IDs, timestamps, routes, retrieved IDs and outcomes before replacing the working copy. Keep raw historical data out of Git and shared diagnostics. Resume logging only after the corrected copy passes validation.
+
+## Regression tests
 
 ```bash
 python -m unittest discover -s tests -p "test_audit.py" -v
+python -m unittest discover -s tests -p "test_audit.py" -k test_concurrent_ -v
+python -m py_compile src/audit.py
+git check-ignore -v runtime/audit.jsonl
 ```
 
-`src.audit.write_log(state)` accepts the internal graph state with `request_id`, `masked_message`, `route`, `documents` (list of dicts with `id`) and `outcome`. It returns `None` and writes to `runtime/audit.jsonl`. Use `log_path=` in tests. Only timestamp (UTC), request ID, masked message, route, unique retrieved IDs and outcome are persisted. No raw document content, prompt or arbitrary state fields are written. The local mask handles the supplied email/phone fixtures and common credential patterns; this is not a comprehensive personal data or secret detector.
-
-## Integration (Person 2)
-Call `write_log` once at the pending approval boundary and again at the terminal outcome (also for refusals and failures). Use the same internal request ID, original masked message and route after resume. The logger preserves the original timestamp and message and combines retrieved IDs, with one line per request. Repeated terminal outcomes are no-ops; conflicting terminal outcomes raise `AuditDataError`. Pass `mask=mask_pii` if using the shared graph privacy helper. The local defensive mask is always applied. The graph must mask inputs **before any model call**; logging cannot retroactively protect a model input. Catch `AuditDataError` or `AuditIOError` and report a readable audit failure rather than claiming success. Do not repeatedly attempt a failing audit node. Do not retry a side-effect merely because logging failed. The logger is not an approval mechanism.
-
-## Git exclusions
-Append missing patterns to the existing `.gitignore` (coordinate shared paths; never replace teammates' patterns):
-
-```gitignore
-.venv/
-__pycache__/
-*.pyc
-runtime/
-chroma_db/
-chroma_store/
-chroma_data/
-.env
-.env.*
-!.env.example
-.aws/
-credentials
-credentials.json
-```
-
-Confirm the actual Chroma persistence directory with Person 1 and ignore it too. Never commit AWS keys, secrets or account numbers. Keep the safe root `sample_log.jsonl` tracked; update it with sanitized actual output during integration. This atomic JSONL rewrite is for a local single-process demo, not a concurrent production audit store.
+The tests use temporary directories and inspect saved JSONL. Concurrent callers synchronize at a barrier before entering the logger. Repeat the second command to exercise different thread schedules. Run the full suite with EXP-05 importable to check shared masking as well as the forced fallback. The suite also checks the original `tests/fixtures/audit_states.json`, `tests/fixtures/privacy_cases.json` and illustrative `sample_log.jsonl`. The root sample is separate from actual runtime output. The repository ignores `runtime/`, including temporary audit files.

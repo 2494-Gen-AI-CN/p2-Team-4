@@ -4,12 +4,21 @@ import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
+
+try:
+    from src.privacy import mask_pii as shared_mask
+except ModuleNotFoundError as exc:
+    if exc.name != "src.privacy":
+        raise
+    shared_mask = None
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT_PATH = ROOT / "runtime" / "audit.jsonl"
 ROUTES = {"policy_question", "claim_lookup", "reimbursement_request", "out_of_scope"}
 OUTCOMES = {"answered", "completed", "rejected", "escalated", "awaiting_approval"}
 FIELDS = {"timestamp", "request_id", "message", "route", "retrieved_ids", "outcome"}
+AUDIT_WRITE_LOCK = Lock()
 
 
 class AuditDataError(ValueError):
@@ -20,10 +29,29 @@ class AuditIOError(OSError):
     """Audit storage failed; graph must not report logging success."""
 
 
+def _apply_mask(mask, text):
+    """Keep private input and adapter diagnostics out of public errors."""
+    try:
+        masked = mask(text)
+    except Exception:
+        raise AuditDataError("Audit masking failed.") from None
+    if not isinstance(masked, str):
+        raise AuditDataError("Invalid masked message.")
+    return masked
+
+
 def mask_pii(text):
     """Defensive demo mask for email, North American phones and common secrets."""
+    if shared_mask is not None:
+        text = _apply_mask(shared_mask, text)
+    # Keep the same independent contact coverage as EXP-10.
     text = re.sub(r"[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}", "[EMAIL]", text)
-    text = re.sub(r"(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}(?!\w)", "[PHONE]", text)
+    separator = r"[^\S\r\n]*(?:[.-][^\S\r\n]*)?"
+    phone = (
+        rf"(?<!\w)(?:\+?1{separator})?(?:\(\d{{3}}\)|\d{{3}}){separator}"
+        rf"\d{{3}}{separator}\d{{4}}(?!\w)"
+    )
+    text = re.sub(phone, "[PHONE]", text)
     text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[SECRET]", text)
     text = re.sub(r"(?i)\b(?:aws_secret_access_key|aws_session_token|api[_ -]?key|password|secret|access[_ -]?token)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", "[SECRET]", text)
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "[SECRET]", text)
@@ -43,10 +71,12 @@ def _unique_ids(values):
 
 
 def _validate_route_outcome(route, outcome):
-    if not isinstance(route, str) or route not in ROUTES:
-        raise AuditDataError("Invalid audit route.")
     if not isinstance(outcome, str) or outcome not in OUTCOMES:
         raise AuditDataError("Invalid audit outcome.")
+    if route is None and outcome == "escalated":
+        return
+    if not isinstance(route, str) or route not in ROUTES:
+        raise AuditDataError("Invalid audit route.")
 
 
 def _build_record(state, mask):
@@ -59,10 +89,8 @@ def _build_record(state, mask):
         if not isinstance(message, str) or not isinstance(documents, list):
             raise AuditDataError("Invalid message or documents.")
         retrieved_ids = _unique_ids(doc["id"] for doc in documents)
-        # A caller may supply Person 2's masker; local masking is always applied.
-        message = mask(message) if mask is not None else message
-        if not isinstance(message, str):
-            raise AuditDataError("Invalid masked message.")
+        if mask is not None:
+            message = _apply_mask(mask, message)
         return {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "request_id": request_id,
@@ -94,8 +122,8 @@ def _read_records(path):
                 records[request_id] = row
     except FileNotFoundError:
         return {}
-    except (ValueError, TypeError, KeyError) as exc:
-        raise AuditDataError("Existing audit log is malformed or unsafe.") from exc
+    except (ValueError, TypeError, KeyError):
+        raise AuditDataError("Existing audit log is malformed or unsafe.") from None
     return records
 
 
@@ -122,25 +150,28 @@ def write_log(state, *, log_path=None, mask=None):
 
     Default path: runtime/audit.jsonl. Optional path and masker support tests.
     Uses the graph's internal state (not the UI result). Returns None.
-    Designed for the team's local single-process demo, not concurrent writers.
+    Threads in one Python process share the audit lock.
     """
     path = Path(log_path) if log_path is not None else AUDIT_PATH
     record = _build_record(state, mask)
     try:
-        records = _read_records(path)
-        request_id = record["request_id"]
-        previous = records.get(request_id)
-        if previous is not None:
-            if previous["route"] != record["route"]:
-                raise AuditDataError("Request ID already belongs to another route.")
-            if previous["outcome"] != "awaiting_approval":
-                if record["outcome"] in {previous["outcome"], "awaiting_approval"}:
-                    return  # Duplicate or stale replay; keep terminal record.
-                raise AuditDataError("Request already has a different final outcome.")
-            record["timestamp"] = previous["timestamp"]
-            record["message"] = previous["message"]
-            record["retrieved_ids"] = list(dict.fromkeys(previous["retrieved_ids"] + record["retrieved_ids"]))
-        records[request_id] = record
-        _save_records(path, records)
+        # Every writer must base its transition on the last committed file.
+        with AUDIT_WRITE_LOCK:
+            records = _read_records(path)
+            request_id = record["request_id"]
+            previous = records.get(request_id)
+            if previous is not None:
+                if previous["route"] != record["route"]:
+                    raise AuditDataError("Request ID already belongs to another route.")
+                if previous["outcome"] != "awaiting_approval":
+                    if record["outcome"] in {previous["outcome"], "awaiting_approval"}:
+                        return  # Duplicate or stale replay; keep terminal record.
+                    raise AuditDataError("Request already has a different final outcome.")
+                record["timestamp"] = previous["timestamp"]
+                record["message"] = previous["message"]
+                combined_ids = previous["retrieved_ids"] + record["retrieved_ids"]
+                record["retrieved_ids"] = list(dict.fromkeys(combined_ids))
+            records[request_id] = record
+            _save_records(path, records)
     except OSError as exc:
         raise AuditIOError("Unable to save the audit log.") from exc

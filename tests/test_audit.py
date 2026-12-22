@@ -1,13 +1,19 @@
 import json
 import tempfile
+import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from threading import Barrier
+from unittest.mock import DEFAULT, patch
 
+from src import audit
 from src.audit import AuditDataError, AuditIOError, mask_pii, write_log
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
+PHONE = "416\u00A0-\u00A0555\u00A0-\u00A00100"
 
 
 def state(request_id="REQ-001", outcome="answered", **changes):
@@ -142,6 +148,196 @@ class AuditTests(unittest.TestCase):
     def test_optional_masker(self):
         self.save(state(masked_message="qa@example.invalid"), mask=lambda text: "Contact " + text)
         self.assertEqual(self.rows()[0]["message"], "Contact [EMAIL]")
+
+    def save_together(self, requests):
+        # Wait before calling the logger so no thread holds the lock at the barrier.
+        start = Barrier(len(requests), timeout=5)
+
+        def worker(data):
+            start.wait()
+            self.save(data)
+
+        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+            futures = [pool.submit(worker, data) for data in requests]
+            for future in futures:
+                future.result(timeout=10)
+
+    def test_concurrent_distinct_requests(self):
+        self.save_together([state("REQ-A"), state("REQ-B")])
+        self.assertCountEqual([row["request_id"] for row in self.rows()], ["REQ-A", "REQ-B"])
+
+    def test_concurrent_many_requests(self):
+        ids = [f"REQ-{number}" for number in range(8)]
+        self.save_together([state(key, masked_message=key) for key in ids])
+        self.assertCountEqual([(r["request_id"], r["message"]) for r in self.rows()],
+                              [(key, key) for key in ids])
+
+    def test_concurrent_pending_to_terminal(self):
+        outcomes = {"REQ-A": "completed", "REQ-B": "rejected"}
+        for key in outcomes:
+            self.save(state(key, "awaiting_approval", route="reimbursement_request", masked_message=key))
+        original = {row["request_id"]: row for row in self.rows()}
+        self.save_together([
+            state(key, outcome, route="reimbursement_request",
+                  documents=[{"id": "POL-001"}, {"id": "POL-002"}])
+            for key, outcome in outcomes.items()
+        ])
+        rows = self.rows()
+        self.assertCountEqual([row["request_id"] for row in rows], list(outcomes))
+        for row in rows:
+            key = row["request_id"]
+            self.assertEqual(row["outcome"], outcomes[key])
+            self.assertEqual(row["timestamp"], original[key]["timestamp"])
+            self.assertEqual(row["message"], key)
+            self.assertEqual(row["retrieved_ids"], ["POL-001", "POL-002"])
+
+    def test_concurrent_duplicate_replay(self):
+        self.save_together([state() for _ in range(6)])
+        row, = self.rows()
+        self.assertEqual(row["request_id"], "REQ-001")
+        self.assertEqual(row["outcome"], "answered")
+
+    def test_concurrent_stale_pending_cannot_restore_terminal(self):
+        for outcome in ("completed", "rejected"):
+            pending = state(outcome, "awaiting_approval", route="reimbursement_request")
+            self.save(pending)
+            self.save_together([pending, dict(pending, outcome=outcome), pending])
+            self.save(pending)
+        self.assertCountEqual([(r["request_id"], r["outcome"]) for r in self.rows()],
+                              [("completed", "completed"), ("rejected", "rejected")])
+
+    def test_concurrent_conflicting_terminal_outcomes(self):
+        pending = state(outcome="awaiting_approval", route="reimbursement_request")
+        self.save(pending)
+        with self.assertRaisesRegex(AuditDataError, "different final outcome"):
+            self.save_together([dict(pending, outcome="completed"), dict(pending, outcome="rejected")])
+        row, = self.rows()
+        self.assertIn(row["outcome"], ("completed", "rejected"))
+        self.assertFalse(audit.AUDIT_WRITE_LOCK.locked())
+        self.save(state("REQ-002"))
+        self.assertEqual(self.rows()[0], row)
+
+    def test_lock_covers_read_and_replacement(self):
+        # Verify protection even if the scheduler happens to serialize workers.
+        def check_lock(*args, **kwargs):
+            self.assertTrue(audit.AUDIT_WRITE_LOCK.locked())
+            return DEFAULT
+
+        with (
+            patch.object(audit, "_read_records", wraps=audit._read_records, side_effect=check_lock) as read,
+            patch.object(audit.os, "replace", wraps=audit.os.replace, side_effect=check_lock) as replace,
+        ):
+            self.save(state())
+        read.assert_called_once()
+        replace.assert_called_once()
+        self.assertFalse(audit.AUDIT_WRITE_LOCK.locked())
+
+    def test_storage_failure_releases_lock_and_preserves_pending(self):
+        pending = state(outcome="awaiting_approval", route="reimbursement_request")
+        self.save(pending)
+        before = self.path.read_bytes()
+        for operation in ("fsync", "replace"):
+            with self.subTest(operation=operation), patch.object(audit.os, operation, side_effect=OSError):
+                with self.assertRaises(AuditIOError):
+                    self.save(dict(pending, outcome="completed"))
+                self.assertFalse(audit.AUDIT_WRITE_LOCK.locked())
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        self.save(dict(pending, outcome="completed"))
+        self.assertEqual(self.rows()[0]["outcome"], "completed")
+
+    def test_unclassified_escalation_survives_replay_and_later_write(self):
+        failed = state(outcome="escalated", route=None, masked_message="Contact qa@example.invalid",
+                       documents=[{"id": "POL-001"}, {"id": "POL-001"}])
+        self.save(failed)
+        self.assertIn('"route": null', self.path.read_text(encoding="utf-8"))
+        original, = self.rows()
+        self.assertIsNone(original["route"])
+        self.assertEqual(original["request_id"], failed["request_id"])
+        self.assertEqual(original["outcome"], "escalated")
+        self.assertEqual(original["message"], "Contact [EMAIL]")
+        self.assertEqual(original["retrieved_ids"], ["POL-001"])
+        self.assertEqual(datetime.fromisoformat(original["timestamp"]).tzinfo, timezone.utc)
+        self.save(failed)
+        self.save(state("REQ-002", "rejected", route="out_of_scope"))
+        first, second = self.rows()
+        self.assertEqual(first, original)
+        self.assertEqual((second["route"], second["outcome"]), ("out_of_scope", "rejected"))
+
+    def test_invalid_route_outcome_combinations(self):
+        for route, outcome in (
+            (None, "answered"), (None, "completed"), (None, "rejected"), (None, "awaiting_approval"),
+            ("None", "escalated"), ("unknown", "escalated"), ([], "escalated"), (1, "completed"),
+            ("claim_lookup", None), ("claim_lookup", {}), ("claim_lookup", "unknown"),
+        ):
+            with self.subTest(route=route, outcome=outcome):
+                with self.assertRaises(AuditDataError):
+                    self.save(state(route=route, outcome=outcome))
+                self.assertFalse(self.path.exists())
+
+    def test_invalid_existing_route_outcome_is_preserved(self):
+        self.save(state())
+        row, = self.rows()
+        for route, outcome in ((None, "completed"), ("None", "escalated"), ([], "answered")):
+            with self.subTest(route=route, outcome=outcome):
+                self.path.write_text(json.dumps(dict(row, route=route, outcome=outcome)) + "\n")
+                before = self.path.read_bytes()
+                with self.assertRaises(AuditDataError):
+                    self.save(state("REQ-002"))
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_unicode_phone_masked_by_default(self):
+        self.save(state(masked_message=f"EXP001 {PHONE} POL-001"))
+        row, = self.rows()
+        self.assertEqual(row["message"], "EXP001 [PHONE] POL-001")
+        self.assertNotIn(PHONE, self.path.read_text(encoding="utf-8"))
+
+    def test_fallback_masks_contacts_and_credentials(self):
+        with patch.object(audit, "shared_mask", None):
+            message = f"EXP001 {PHONE} (416) 555-0100 qa@example.invalid api_key=example Bearer demo"
+            self.save(state(masked_message=message))
+        row, = self.rows()
+        self.assertEqual(row["message"], "EXP001 [PHONE] [PHONE] [EMAIL] [SECRET] [SECRET]")
+        self.assertEqual(row["retrieved_ids"], ["POL-001"])
+
+    def test_custom_masker_cannot_bypass_defensive_mask(self):
+        self.save(state(), mask=lambda text: f"{PHONE} qa@example.invalid password=example")
+        self.assertEqual(self.rows()[0]["message"], "[PHONE] [EMAIL] [SECRET]")
+
+    def test_masking_errors_are_sanitized_and_preserve_records(self):
+        def broken(text):
+            if text != PHONE:
+                return text
+            raise RuntimeError(f"private diagnostic {text}")
+
+        with self.assertRaises(AuditDataError):
+            self.save(state(masked_message=PHONE), mask=broken)
+        self.assertFalse(self.path.exists())
+        self.save(state())
+        before = self.path.read_bytes()
+        for custom, shared in ((broken, None), (None, broken), (lambda text: None, None)):
+            with self.subTest(custom=custom, shared=shared), patch.object(audit, "shared_mask", shared):
+                try:
+                    self.save(state("REQ-002", masked_message=PHONE), mask=custom)
+                except AuditDataError:
+                    error = traceback.format_exc()
+                    self.assertNotIn(PHONE, error)
+                    self.assertNotIn("private diagnostic", error)
+                else:
+                    self.fail("Expected a controlled masking failure")
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_unsafe_historical_message_blocks_rewrite(self):
+        self.save(state())
+        row, = self.rows()
+        row["message"] = PHONE
+        self.path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        before = self.path.read_bytes()
+        with self.assertRaises(AuditDataError) as error:
+            self.save(state("REQ-002"))
+        self.assertNotIn(PHONE, str(error.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(audit.AUDIT_WRITE_LOCK.locked())
 
 
 if __name__ == "__main__":
