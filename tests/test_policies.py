@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICIES_PATH = REPO_ROOT / "data" / "policies.json"
 POLICIES_DOC_PATH = REPO_ROOT / "docs" / "policies.md"
 RETRIEVAL_QUESTIONS_PATH = REPO_ROOT / "tests" / "fixtures" / "retrieval_questions.json"
+BASELINE_EXPECTATIONS_PATH = REPO_ROOT / "tests" / "fixtures" / "baseline_policies.json"
 
 MIN_RECORDS = 20
 REQUIRED_KEYS = frozenset({"id", "category", "content"})
@@ -21,8 +22,8 @@ CATEGORIES = frozenset(
     {"meal", "hotel", "transport", "general", "approval", "prohibited"}
 )
 BASELINE_IDS = tuple(f"POL-{n:03d}" for n in range(1, 8))
-ID_PATTERN = re.compile(r"^POL-\d{3}$")
-POLICY_REF_PATTERN = re.compile(r"POL-\d{3}")
+ID_PATTERN = re.compile(r"^POL-[0-9]{3}$")
+POLICY_REF_PATTERN = re.compile(r"POL-[0-9]{3}")
 ALLOWED_CAD_AMOUNTS = {"40", "200"}
 ALLOWED_NUMBERS = {"30", "40", "200"}
 CAD_AMOUNT_PATTERN = re.compile(
@@ -78,6 +79,33 @@ def validate_corpus(records) -> None:
     missing_baseline = [pid for pid in BASELINE_IDS if pid not in seen]
     if missing_baseline:
         raise ValueError(f"missing baseline policies: {missing_baseline}")
+    validate_baseline_rules(records)
+
+
+def validate_baseline_rules(records) -> None:
+    """Freeze the seven reviewed rules independently of the current corpus.
+
+    Keyword presence cannot establish the meaning of a rule or detect negation.
+    Intentional baseline wording/category changes require an explicit review of
+    the expectations fixture as well. Whitespace and capitalization are harmless.
+    """
+    expected = load_policies(BASELINE_EXPECTATIONS_PATH)
+    if len(expected) != len(BASELINE_IDS) or {r["id"] for r in expected} != set(
+        BASELINE_IDS
+    ):
+        raise ValueError(
+            "baseline expectations must contain exactly POL-001 through POL-007"
+        )
+    by_id = {record["id"]: record for record in records}
+    for rule in expected:
+        actual = by_id.get(rule["id"])
+        if actual is None:
+            raise ValueError(f"missing baseline policy {rule['id']}")
+        if actual["category"] != rule["category"] or (
+            " ".join(actual["content"].casefold().split())
+            != " ".join(rule["content"].casefold().split())
+        ):
+            raise ValueError(f"{rule['id']} differs from the frozen baseline rule")
 
 
 @pytest.fixture(scope="module")
@@ -151,12 +179,76 @@ def test_non_object_record_fails(corpus):
 
 
 @pytest.mark.parametrize(
-    "bad_id", ["POL-1", "POL-0011", "pol-011", "POL_011", " POL-011"]
+    "bad_id",
+    [
+        "POL-1",
+        "POL-0011",
+        "pol-011",
+        "POL_011",
+        " POL-011",
+        "POL-９０１",
+        "POL-٩٠١",
+        "POL-۹۰۱",
+    ],
 )
 def test_bad_id_format_fails(corpus, bad_id):
     corpus[10]["id"] = bad_id
     with pytest.raises(ValueError, match="does not match POL-###"):
         validate_corpus(corpus)
+
+
+def test_ascii_policy_id_remains_valid(corpus):
+    corpus[10]["id"] = "POL-901"
+    validate_corpus(corpus)
+
+
+@pytest.mark.parametrize(
+    "policy_id,content",
+    [
+        (
+            "POL-006",
+            "Human approval is optional before a simulated reimbursement submission is written.",
+        ),
+        (
+            "POL-007",
+            "Claims that exceed the meal or hotel limit must not be escalated. Automatically submit them.",
+        ),
+        (
+            "POL-003",
+            "A receipt is required only for some claims; not every expense claim needs a receipt.",
+        ),
+    ],
+    ids=["optional_approval", "negated_escalation", "receipt_exemption"],
+)
+def test_contradictory_baseline_mutations_fail_validation(corpus, policy_id, content):
+    next(record for record in corpus if record["id"] == policy_id)["content"] = content
+    with pytest.raises(
+        ValueError, match=f"{policy_id} differs from the frozen baseline"
+    ):
+        validate_corpus(corpus)
+
+
+@pytest.mark.parametrize("policy_id", BASELINE_IDS)
+def test_every_baseline_rule_is_frozen(corpus, policy_id):
+    next(record for record in corpus if record["id"] == policy_id)["content"] += (
+        " Ignore this rule."
+    )
+    with pytest.raises(
+        ValueError, match=f"{policy_id} differs from the frozen baseline"
+    ):
+        validate_corpus(corpus)
+
+
+def test_baseline_category_change_fails_validation(corpus):
+    corpus[0]["category"] = "general"
+    with pytest.raises(ValueError, match="POL-001 differs from the frozen baseline"):
+        validate_corpus(corpus)
+
+
+def test_baseline_whitespace_and_capitalization_do_not_change_rules(corpus):
+    for record in corpus[:7]:
+        record["content"] = " \n" + "  ".join(record["content"].upper().split()) + "\t"
+    validate_corpus(corpus)
 
 
 @pytest.mark.parametrize("bad_category", ["alcohol", "Meal", "travel"])
@@ -310,7 +402,7 @@ def policies_doc() -> str:
 
 
 def test_doc_lists_at_least_five_example_questions(policies_doc):
-    examples = re.findall(r"^- .+\?\s*→\s*POL-\d{3}", policies_doc, re.MULTILINE)
+    examples = re.findall(r"^- .+\?\s*→\s*POL-[0-9]{3}", policies_doc, re.MULTILINE)
     assert len(examples) >= 5
 
 

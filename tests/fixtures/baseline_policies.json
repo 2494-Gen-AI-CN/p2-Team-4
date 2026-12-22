@@ -1,0 +1,37 @@
+[
+  {
+    "id": "POL-001",
+    "category": "meal",
+    "content": "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, inclusive of the limit. A meal costing more than CAD 40 must be escalated for manual review. A receipt is required and eligible claims still require human approval."
+  },
+  {
+    "id": "POL-002",
+    "category": "hotel",
+    "content": "Hotel expenses are limited to a single-night stay in this prototype. The maximum amount for one night is CAD 200, inclusive. Amounts above CAD 200 are escalated for manual review. A receipt is required."
+  },
+  {
+    "id": "POL-003",
+    "category": "general",
+    "content": "A receipt is required for every expense claim, regardless of category or amount. If a receipt is missing, escalate the claim for manual review; do not submit it automatically."
+  },
+  {
+    "id": "POL-004",
+    "category": "general",
+    "content": "An expense claim must be submitted within 30 calendar days of the expense, including day 30. A claim older than 30 days is escalated. Negative days are invalid."
+  },
+  {
+    "id": "POL-005",
+    "category": "prohibited",
+    "content": "Alcohol purchases are not reimbursable. Reject claims in the alcohol category and do not create a reimbursement submission for them."
+  },
+  {
+    "id": "POL-006",
+    "category": "approval",
+    "content": "All eligible reimbursement submissions require explicit human approval before the simulated submission is written. An eligible or reviewed claim is not yet approved. Human rejection stops the workflow without a write."
+  },
+  {
+    "id": "POL-007",
+    "category": "approval",
+    "content": "Claims that exceed an applicable meal or hotel expense limit must be escalated for manual review. The assistant must not automatically submit an over-limit claim, even if a receipt is present."
+  }
+]
