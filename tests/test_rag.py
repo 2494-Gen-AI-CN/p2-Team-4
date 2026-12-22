@@ -1,11 +1,17 @@
 """EXP-04 offline tests for the k=3 vs k=5 evaluation runner; fakes only.
 
-Nothing here calls Bedrock or imports the real retriever, generator or graph.
-Rates used below are made-up test numbers, not real Bedrock prices.
+Nothing here calls Bedrock. Most tests use no real retriever, generator or graph.
+The last section runs the real graph with fake models. It needs ``src.runtime``, so
+it is skipped on feature/exp-04 alone and runs once the branches are integrated.
+Rates and token counts below are made-up test numbers, not real Bedrock usage.
 """
 
+import copy
+import importlib
 import itertools
 import json
+import re
+import socket
 import subprocess
 import sys
 from collections.abc import Callable
@@ -18,8 +24,11 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
 from src.evaluate import (
+    AWS_SETTINGS,
     DEFAULT_QUESTIONS_PATH,
+    DEFAULT_SCENARIOS_PATH,
     KEY_TERMS,
+    MODEL_PIECES,
     REPO_ROOT,
     UNAVAILABLE,
     Rates,
@@ -38,6 +47,13 @@ ANSWER_BY_TEXT = {q["question"]: q["expected_answer"] for q in QUESTIONS}
 ID_BY_TEXT = {q["question"]: q["id"] for q in QUESTIONS}
 FILLER = ["POL-020", "POL-021", "POL-022", "POL-023", "POL-024"]
 TEST_RATES = Rates("2026-12-19", 0.06, 0.24, 0.02)  # made-up test numbers
+
+
+@pytest.fixture(autouse=True)
+def no_aws_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without these no test can start a live run, even with the real modules."""
+    for name in AWS_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
 
 
 def _ranking(question: dict[str, Any]) -> list[str]:
@@ -312,6 +328,65 @@ def test_wrong_or_incomplete_answer_fails_with_valid_citations(
     assert record["grounded_pass"] is False
 
 
+EXACT_LIMITS = [("Q01", "40", "POL-001"), ("Q02", "200", "POL-002")]
+
+
+@pytest.mark.parametrize(("question_id", "limit", "source"), EXACT_LIMITS)
+@pytest.mark.parametrize(
+    "amount",
+    ["CAD {}", "CAD {}.00", "${}", "{} CAD", "CAD ${}", "CA${}", "**CAD {}**", "CAD{}",
+     "{} dollars", "CAD {}, or ${}.00,"],
+)  # fmt: skip
+def test_the_exact_limit_is_accepted(
+    question_id: str, limit: str, source: str, amount: str
+) -> None:
+    text = f"The limit is {amount.replace('{}', limit)} for 1 night or meal ({source})."
+    assert _answer_for(question_id, text)["grounded_pass"] is True
+
+
+@pytest.mark.parametrize(("question_id", "limit", "source"), EXACT_LIMITS)
+@pytest.mark.parametrize(
+    "amount",
+    ["CAD {}.01", "${}.01", "{}.01 CAD", "CAD 1,0{}", "1,0{} CAD", "CAD 1{}", "CAD {}0",
+     "CAD -{}", "CAD {}k", "US${}", "USD {}", "{} USD", "\u20ac{}", "{}", "forty",
+     "CAD {} or CAD 50", "CAD {}, but $65 with approval", "CAD {} to 250", "CAD {}-250",
+     "30-{} CAD", "CAD {} $50"],
+)  # fmt: skip
+def test_any_other_amount_is_rejected(
+    question_id: str, limit: str, source: str, amount: str
+) -> None:
+    text = f"The limit is {amount.replace('{}', limit)} ({source})."
+    record = _answer_for(question_id, text)
+    assert record["citation_valid"] is True
+    assert record["answer_correct"] is False
+    assert record["grounded_pass"] is False
+
+
+def test_a_day_count_next_to_an_amount_is_not_a_second_amount() -> None:
+    text = "The limit is CAD 40 and 30 days is the deadline (POL-001)."
+    assert _answer_for("Q01", text)["answer_correct"] is True
+
+
+@pytest.mark.parametrize(
+    ("text", "correct"),
+    [
+        ("Yes, day 30 is included.", True),
+        ("Yes. Claims within 30 days are accepted, and the 30th day is included.", True),
+        ("Yes, within 30 calendar days, for claims up to CAD 40.", True),
+        ("Yes, within 30.5 days.", False),
+        ("Yes, within 130 days.", False),
+        ("Yes, within 1,030 days.", False),
+        ("Yes, within 31 days.", False),
+        ("Yes, within 30 days, or within 60 days with approval.", False),
+        ("Yes, within 30 to 45 days.", False),
+        ("Yes, it is included up to CAD 30.", False),
+        ("Yes, within thirty days.", False),
+    ],
+)  # fmt: skip
+def test_q04_needs_exactly_30_days(text: str, correct: bool) -> None:
+    assert _answer_for("Q04", text)["answer_correct"] is correct
+
+
 def test_supported_question_without_key_terms_is_rejected(tmp_path: Path) -> None:
     path = tmp_path / "questions.json"
     path.write_text(
@@ -408,8 +483,11 @@ def test_missing_rates_or_usage_are_unavailable_not_zero() -> None:
     result = evaluate_components(
         3, retrieve=RankedRetriever(), generate=honest_generate, rates=TEST_RATES
     )
-    assert result["usage"]["chat"]["input_tokens"] == UNAVAILABLE
-    assert result["usage"]["chat"]["questions_with_usage"] == {"num": 0, "den": 12}
+    # Plain functions: whether they called a model cannot be seen, so not zero.
+    chat = result["usage"]["chat"]
+    assert chat["input_tokens"] == UNAVAILABLE and not chat["complete"]
+    assert chat["observed_subtotal"]["input_tokens"] == UNAVAILABLE
+    assert chat["questions"] == {"reported": 0, "known_zero": 0, "unknown": 12}
     assert result["usage"]["embedding"]["tokens_observed"] == UNAVAILABLE
     assert result["cost"]["chat_usd"] == UNAVAILABLE
 
@@ -423,11 +501,39 @@ def test_embedding_estimate_is_ceil_chars_over_four() -> None:
     assert result["usage"]["embedding"]["tokens_estimate"] == expected
 
 
-def test_rates_are_validated() -> None:
+def test_rate_date_is_validated() -> None:
     with pytest.raises(ValueError):
         Rates("19/12/2026", 0.1, 0.1, 0.1)
-    with pytest.raises(ValueError):
-        Rates("2026-12-19", -0.1, 0.1, 0.1)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize(
+    "bad", [float("inf"), float("-inf"), float("nan"), -0.1, -1, True, False, "0.1", None]
+)  # fmt: skip
+def test_invalid_rates_are_rejected(position: int, bad: Any) -> None:
+    values: list[Any] = [0.1, 0.1, 0.1]
+    values[position] = bad
+    with pytest.raises(ValueError, match="per_1k"):
+        Rates("2026-12-19", *values)
+
+
+@pytest.mark.parametrize("good", [0, 0.0, 0.00006, 3])
+def test_zero_and_positive_rates_are_accepted(good: float) -> None:
+    cost = compute_cost(1000, 1000, 1000, Rates("2026-12-19", good, good, good))
+    assert cost["total_usd_including_estimate"] == pytest.approx(3 * good)
+
+
+@pytest.mark.parametrize("bad", ["inf", "-inf", "nan", "-0.1", "True"])
+def test_cli_rejects_invalid_rates(tmp_path: Path, bad: str) -> None:
+    out = tmp_path / "x.json"
+    with pytest.raises(SystemExit) as exc:
+        main(
+            ["components", "--k", "3", "--out", str(out), "--rate-date", "2026-12-19",
+             f"--nova-input-per-1k={bad}", "--nova-output-per-1k=0.1",
+             "--titan-per-1k=0.1"]
+        )  # fmt: skip
+    assert exc.value.code == 2
+    assert not out.exists()
 
 
 def test_chat_usage_is_captured_through_the_langchain_callback() -> None:
@@ -446,11 +552,106 @@ def test_chat_usage_is_captured_through_the_langchain_callback() -> None:
         3, retrieve=RankedRetriever(), generate=generate, rates=TEST_RATES
     )
     chat = result["usage"]["chat"]
-    assert chat["by_model"] == {
+    assert chat["complete"] is True
+    assert (chat["input_tokens"], chat["output_tokens"]) == (1200, 240)
+    assert chat["observed_subtotal"]["by_model"] == {
         "fake-nova": {"input_tokens": 1200, "output_tokens": 240, "total_tokens": 1440}
     }
-    assert chat["questions_with_usage"] == {"num": 12, "den": 12}
+    assert chat["questions"] == {"reported": 12, "known_zero": 0, "unknown": 0}
     assert result["cost"]["chat_usd"] == pytest.approx(0.1296)
+    assert result["cost"]["chat_usd_observed_subtotal"] == pytest.approx(0.1296)
+
+
+def _reply(with_usage: bool, model_name: str | None = "fake-nova") -> AIMessage:
+    usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    return AIMessage(
+        content="ok",
+        usage_metadata=usage if with_usage else None,
+        response_metadata={"model_name": model_name} if model_name else {},
+    )
+
+
+def _generate_with_calls(replies: dict[str, list[Any]], default: list[Any]) -> Any:
+    """Call a fake chat model once per listed reply; an exception fails that call."""
+
+    def generate(request: str, documents: list, facts: dict, feedback: str) -> Any:
+        planned = replies.get(ID_BY_TEXT[request], default)
+        for reply in planned:
+            GenericFakeChatModel(
+                messages=iter([reply] if isinstance(reply, AIMessage) else [])
+            ).invoke(request)
+        return honest_generate(request, documents, facts, feedback)
+
+    return generate
+
+
+def _usage_of(result: dict[str, Any], question_id: str) -> str:
+    return next(r for r in result["questions"] if r["id"] == question_id)["usage"]
+
+
+def test_usage_from_one_of_twelve_calls_is_a_subtotal_not_the_run_cost() -> None:
+    generate = _generate_with_calls({"Q01": [_reply(True)]}, [_reply(False)])
+    result = evaluate_components(
+        3, retrieve=RankedRetriever(), generate=generate, rates=TEST_RATES
+    )
+    chat, cost = result["usage"]["chat"], result["cost"]
+    assert chat["questions"] == {"reported": 1, "known_zero": 0, "unknown": 11}
+    assert chat["complete"] is False
+    assert chat["input_tokens"] == chat["output_tokens"] == UNAVAILABLE
+    assert chat["observed_subtotal"]["input_tokens"] == 100
+    assert chat["observed_subtotal"]["output_tokens"] == 20
+    assert cost["chat_usd_observed_subtotal"] == pytest.approx(0.0108)
+    assert cost["chat_usd"] == UNAVAILABLE
+    assert cost["total_usd_including_estimate"] == UNAVAILABLE
+
+    table, _ = compare_table(result, result)
+    assert "| Chat cost USD (observed subtotal) | 0.0108 (partial) |" in table
+    assert "| Total cost USD (includes estimate) | unavailable |" in table
+
+
+def test_failed_call_is_unknown_and_an_uncalled_model_is_a_known_zero() -> None:
+    # Q02: the call fails. Q04: a second call in the same question reports nothing.
+    generate = _generate_with_calls(
+        {"Q02": [RuntimeError("fails")], "Q04": [_reply(True), _reply(False)]},
+        [_reply(True)],
+    )
+    result = evaluate_components(
+        3, retrieve=RankedRetriever(fail_on="Q03"), generate=generate, rates=TEST_RATES
+    )
+    q02 = next(r for r in result["questions"] if r["id"] == "Q02")
+    assert q02["failure"]["stage"] == "generate"
+    assert (q02["model_calls_started"], q02["model_calls_with_usage"]) == (1, 0)
+    assert _usage_of(result, "Q02") == _usage_of(result, "Q04") == "unknown"
+    assert _usage_of(result, "Q03") == "known_zero"  # retrieval failed first
+    chat = result["usage"]["chat"]
+    assert chat["questions"] == {"reported": 9, "known_zero": 1, "unknown": 2}
+    assert chat["observed_subtotal"]["input_tokens"] == 1000  # 9 plus Q04's first
+
+
+def test_known_zero_questions_keep_the_run_cost_complete() -> None:
+    generate = _generate_with_calls({}, [_reply(True)])
+    result = evaluate_components(
+        3, retrieve=RankedRetriever(fail_on="Q03"), generate=generate, rates=TEST_RATES
+    )
+    chat = result["usage"]["chat"]
+    assert chat["complete"] is True and chat["input_tokens"] == 1100
+    assert result["cost"]["chat_usd"] == pytest.approx(1.1 * 0.06 + 0.22 * 0.24)
+
+    def nothing(query: str, k: int = 3, category: str | None = None) -> list:
+        return []
+
+    empty = evaluate_components(
+        3, retrieve=nothing, generate=honest_generate, rates=TEST_RATES
+    )
+    assert empty["usage"]["chat"]["questions"]["known_zero"] == 12
+    assert empty["usage"]["chat"]["input_tokens"] == 0
+    assert empty["cost"]["chat_usd"] == 0
+
+
+def test_usage_without_a_model_name_is_still_counted() -> None:
+    generate = _generate_with_calls({}, [_reply(True, model_name=None)])
+    result = evaluate_components(3, retrieve=RankedRetriever(), generate=generate)
+    assert result["usage"]["chat"]["input_tokens"] == 1200
 
 
 # --------------------------------------------------------------- compare
@@ -478,7 +679,8 @@ def test_compare_prints_markdown_table_with_denominators(
     assert "| Metric | k=3 | k=5 |" in out
     assert "| Evidence recall (supported) | 10/11 (90.9%) | 11/11 (100.0%) |" in out
     assert "| Grounded answer pass rate (all) | 11/12 (91.7%) | 12/12 (100.0%) |" in out
-    assert "| Chat cost USD (observed tokens) | unavailable | unavailable |" in out
+    assert "| Chat cost USD (whole run) | unavailable | unavailable |" in out
+    assert "NOT A CONTROLLED COMPARISON" not in out
 
 
 def test_compare_refuses_mismatched_kinds_and_warns_on_same_k(
@@ -493,6 +695,112 @@ def test_compare_refuses_mismatched_kinds_and_warns_on_same_k(
     assert "cannot compare" in capsys.readouterr().err
     _, warnings = compare_table(components, components)
     assert warnings == ["both results use k=3"]
+
+
+HASH_A, HASH_B = "a" * 64, "b" * 64
+CONTROL_CHANGES = [
+    (("run", "fixture", "sha256"), "labelled fixture"),
+    (("controls", "corpus_sha256"), "corpus"),
+    (("controls", "prompt_sha256"), "prompts"),
+    (("controls", "embedding_fingerprint"), "embedding fingerprint"),
+    (("controls", "generation_settings"), "generation settings"),
+    (("config", "chat_model_id"), "chat model"),
+    (("config", "embedding_model_id"), "embedding model"),
+    (("config", "region"), "region"),
+    (("config", "model_calls"), "real or faked models"),
+    (("mode",), "mode"),
+]
+
+
+@pytest.fixture(scope="module", params=["components", "scenarios"])
+def report_pair(request: pytest.FixtureRequest) -> list[dict[str, Any]]:
+    """A k=3 and a k=5 report of one type, with every control the same."""
+    if request.param == "scenarios":
+        return [_run_scenarios(FakeGraph(), k=k) for k in (3, 5)]
+    return [
+        evaluate_components(k, retrieve=RankedRetriever(), generate=honest_generate)
+        for k in (3, 5)
+    ]
+
+
+def _compare_files(
+    tmp_path: Path, pair: list[dict[str, Any]], capsys: pytest.CaptureFixture[str]
+) -> tuple[int, str, str]:
+    paths = [str(_write(tmp_path / f"{i}.json", r)) for i, r in enumerate(pair)]
+    capsys.readouterr()
+    code = main(["compare", *paths])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+@pytest.mark.parametrize("change", ["differs", "missing in one", "missing in both"])
+@pytest.mark.parametrize(("path", "label"), CONTROL_CHANGES)
+def test_a_control_that_does_not_match_stops_the_comparison(
+    tmp_path: Path, capsys, report_pair, path: tuple[str, ...], label: str, change: str
+) -> None:
+    pair = copy.deepcopy(report_pair)
+    values = (HASH_A, HASH_B)
+    for index, report in enumerate(pair):
+        *parents, key = path
+        for parent in parents:
+            report = report[parent]
+        if change == "differs":
+            report[key] = values[index]
+        elif index or change == "missing in both":
+            del report[key]
+    code, out, err = _compare_files(tmp_path, pair, capsys)
+    assert code == 1
+    assert out.startswith("> **NOT A CONTROLLED COMPARISON.**")
+    assert "NOT A CONTROLLED COMPARISON" in err
+    named = [line for line in out.splitlines() if line.startswith("> - ")]
+    assert len(named) == 1 and named[0].startswith(f"> - {label}: ")
+    assert ("not recorded" in named[0]) is (change != "differs")
+    assert "| Metric | k=3 | k=5 |" in out
+
+
+def test_a_different_commit_alone_is_only_a_warning(
+    tmp_path: Path, capsys, report_pair
+) -> None:
+    pair = copy.deepcopy(report_pair)
+    pair[1]["run"]["git_commit"] = "f" * 40
+    code, out, err = _compare_files(tmp_path, pair, capsys)
+    assert code == 0
+    assert err == "warning: the git commit differs between runs\n"
+    assert "NOT A CONTROLLED COMPARISON" not in out
+
+
+def test_different_scenario_fixtures_reach_the_banner(tmp_path: Path, capsys) -> None:
+    fewer = json.loads(DEFAULT_SCENARIOS_PATH.read_text(encoding="utf-8"))[:-1]
+    path = _write(tmp_path / "scenarios.json", fewer)
+    pair = [
+        _run_scenarios(FakeGraph(), k=3),
+        _run_scenarios(FakeGraph(), k=5, scenarios_path=path),
+    ]
+    code, out, _ = _compare_files(tmp_path, pair, capsys)
+    assert code == 1 and "> - labelled fixture: " in out
+    assert "| TS-10 | pass | not in this report |" in out
+
+
+def test_line_endings_do_not_change_the_fixture_hash(tmp_path: Path) -> None:
+    text = DEFAULT_QUESTIONS_PATH.read_bytes().replace(b"\r\n", b"\n")
+    hashes = set()
+    for name, data in (("lf", text), ("crlf", text.replace(b"\n", b"\r\n"))):
+        path = tmp_path / f"{name}.json"
+        path.write_bytes(data)
+        result = evaluate_components(
+            3, retrieve=RankedRetriever(), generate=honest_generate, questions_path=path
+        )
+        hashes.add(result["run"]["fixture"]["sha256"])
+    assert len(hashes) == 1
+
+
+def test_compare_rejects_an_older_or_malformed_report(tmp_path: Path, capsys) -> None:
+    report = _run_scenarios(FakeGraph())
+    old = report | {"schema_version": 1}
+    code, _, err = _compare_files(tmp_path, [old, old], capsys)
+    assert code == 2 and "schema version" in err
+    code, _, err = _compare_files(tmp_path, [report, []], capsys)
+    assert code == 2 and "JSON object" in err
 
 
 def test_format_ratio() -> None:
@@ -540,11 +848,24 @@ def test_cli_rates_are_all_or_nothing(tmp_path: Path) -> None:
     assert exc.value.code == 2
 
 
-def test_cli_scenarios_reports_not_wired(tmp_path: Path, capsys) -> None:
-    out = tmp_path / "scenarios_k3.json"
-    assert main(["scenarios", "--k", "3", "--out", str(out)]) == 1
-    assert "integration day" in capsys.readouterr().err
+@pytest.mark.parametrize("command", ["components", "scenarios"])
+def test_cli_cannot_start_a_real_run_without_its_modules_or_aws_settings(
+    tmp_path: Path, capsys, command: str
+) -> None:
+    out = tmp_path / "result.json"
+    assert main([command, "--k", "3", "--out", str(out)]) == 1
+    integrated = (REPO_ROOT / "src" / "runtime.py").exists()
+    expected = "AWS_PROFILE and AWS_REGION" if integrated else "not on this branch"
+    assert expected in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_half_injected_runs_are_refused() -> None:
+    """Otherwise a "mock" run could call a real model for the other half."""
+    with pytest.raises(ValueError, match="both"):
+        evaluate_components(3, generate=honest_generate)
+    with pytest.raises(ValueError, match="both"):
+        evaluate_scenarios(3, make_adapters=FakeGraph().make_adapters)
 
 
 # ------------------------------------------------------------- scenarios
@@ -628,7 +949,7 @@ class FakeGraph:
         drafts = case.get("expected_attempts") or case.get("max_attempts") or 1
         answer = (
             case.get("expected_answer")
-            or f"value {case.get('expected_answer_contains', '')}"
+            or f"CAD {case.get('expected_answer_contains', '')}"
         )
         return {
             "route": route,
@@ -679,6 +1000,24 @@ def test_scenario_wrapper_overrides_k_and_keeps_category() -> None:
     assert [r["passed"] for r in baseline["scenarios"]] == [
         r["passed"] for r in result["scenarios"]
     ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "passed"),
+    [("The limit is CAD 40.", True), ("The limit is $40.00.", True),
+     ("The limit is CAD 40.01.", False), ("The limit is CAD 140.", False),
+     ("The limit is CAD 400.", False)],
+)  # fmt: skip
+def test_ts01_needs_the_exact_limit(answer: str, passed: bool) -> None:
+    graph = FakeGraph()
+
+    def workflow(message: str, thread_id: str, adapters: FakeAdapters) -> dict:
+        result = graph.workflow(message, thread_id, adapters)
+        return result | {"answer": answer} if "TS-01" in thread_id else result
+
+    ts01 = _run_scenarios(graph, workflow=workflow)["scenarios"][0]
+    assert ts01["checks"]["answer_contains"]["passed"] is passed
+    assert ts01["passed"] is passed
 
 
 def test_scenarios_all_pass_with_resume_and_count_writes() -> None:
@@ -835,7 +1174,8 @@ def test_importing_evaluate_does_not_import_real_components() -> None:
     code = (
         "import sys, src.evaluate; "
         "print(sorted(m for m in ('src.retrieval', 'src.rag', 'src.graph', "
-        "'src.ingest', 'langchain_aws') if m in sys.modules))"
+        "'src.ingest', 'src.runtime', 'src.approval', 'langchain_aws') "
+        "if m in sys.modules))"
     )
     done = subprocess.run(
         [sys.executable, "-c", code],
@@ -847,12 +1187,343 @@ def test_importing_evaluate_does_not_import_real_components() -> None:
     assert done.stdout.strip() == "[]"
 
 
-def test_cli_components_without_real_modules_fails_cleanly(
-    tmp_path: Path, capsys
+# ------------------------------------------- real graph with fake models
+# Real: graph, runtime, Chroma, retrieval, worker checks, reviewer rules, tools and
+# audit. Fake: the four models. Skipped until src.runtime is on the same branch.
+
+
+@pytest.fixture(scope="module")
+def parts() -> Any:
+    """The model fakes from tests/test_integration.py, which ships with src.runtime."""
+    pytest.importorskip("src.runtime", reason="needs the integrated graph")
+    return importlib.import_module("test_integration")
+
+
+@pytest.fixture(scope="module")
+def offline(parts: Any) -> Any:
+    def blocked(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("Network access in an offline test")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(socket.socket, "connect", blocked)
+        patch.setenv("LANGSMITH_TRACING", "false")
+        patch.setenv("LANGCHAIN_TRACING_V2", "false")
+        yield
+
+
+@pytest.fixture(scope="module")
+def store(parts: Any, offline: Any, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("eval-policies") / "chroma"
+    parts.ingest(persist_dir=path, embeddings=parts.FakeEmbeddings())
+    return path
+
+
+def _route(payload: dict[str, Any]) -> dict[str, Any]:
+    text = payload["conversation"][-1]["content"].lower()
+    if text.startswith("submit"):
+        route = "reimbursement_request"
+    elif text.startswith("show") or "its receipt" in text:
+        route = "claim_lookup"
+    else:
+        route = "out_of_scope" if "stock price" in text else "policy_question"
+    return {"route": route, "claim_id": None}
+
+
+def _review(payload: dict[str, Any]) -> dict[str, Any]:
+    wrong = "CAD 400" in payload["draft"]
+    return {
+        "decision": "retry" if wrong else "pass",
+        "feedback": "The limit is CAD 40." if wrong else "",
+    }
+
+
+def _fake_models(parts: Any) -> dict[str, Any]:
+    return {
+        "classifier": parts.BedrockClassifier(parts.FakeConverse(_route)),
+        "embeddings": parts.FakeEmbeddings(),
+        "worker_model": parts.FakeWorker().model,
+        "reviewer": parts.BedrockReviewer(parts.FakeConverse(_review)),
+    }
+
+
+def _snapshot(directory: Path) -> dict[str, int]:
+    return {str(p): p.stat().st_mtime_ns for p in directory.rglob("*") if p.is_file()}
+
+
+@pytest.fixture(scope="module")
+def cli_runs(
+    parts: Any, store: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[int, tuple[Path, dict[str, Any]]]:
+    """``python -m src.evaluate scenarios`` at both k values, with fake models."""
+    directory = tmp_path_factory.mktemp("eval-cli")
+    before = _snapshot(REPO_ROOT / "runtime")
+    runs = {}
+    for k in (3, 5):
+        out = directory / f"scenarios_k{k}.json"
+        args = ["scenarios", "--k", str(k), "--out", str(out), "--store", str(store)]
+        assert main(args, models=_fake_models(parts)) == 0
+        runs[k] = (out, json.loads(out.read_text(encoding="utf-8")))
+    assert _snapshot(REPO_ROOT / "runtime") == before  # only temporary files used
+    return runs
+
+
+@pytest.mark.parametrize("k", [3, 5])
+def test_cli_runs_every_scenario_through_the_real_graph(cli_runs: Any, k: int) -> None:
+    result = cli_runs[k][1]
+    by_id = {r["id"]: r for r in result["scenarios"]}
+    failed = {i: r["checks"] for i, r in by_id.items() if not r["passed"]}
+    assert failed == {}
+    assert result["metrics"]["scenario_pass"] == {"num": 10, "den": 10}
+
+    approved, rejected = by_id["TS-03"], by_id["TS-04"]
+    for record in (approved, rejected):
+        assert record["checks"]["pause"]["actual"] == "awaiting_approval"
+        assert record["checks"]["writes_before_decision"]["actual"] == 0
+    assert (approved["result"]["outcome"], approved["writes"]) == ("completed", 1)
+    assert (rejected["result"]["outcome"], rejected["writes"]) == ("rejected", 0)
+    assert rejected["submit_calls"] == 0
+
+    retried, repeated = by_id["TS-07"], by_id["TS-07"]["variant"]
+    assert retried["result"]["outcome"] == "answered"
+    assert "CAD 40 " in retried["result"]["answer"]
+    assert repeated["result"]["outcome"] == "escalated"
+    for record in (retried, repeated):
+        assert record["result"]["trace"].count("draft") == 2
+
+
+@pytest.mark.parametrize("k", [3, 5])
+def test_both_policy_searches_use_the_variant_k(cli_runs: Any, k: int) -> None:
+    result = cli_runs[k][1]
+    ts01 = result["scenarios"][0]
+    assert ts01["k_calls"] == [
+        {"requested_k": 3, "used_k": k, "category": "meal"},
+        {"requested_k": 3, "used_k": k, "category": None},
+    ]
+    assert result["metrics"]["used_k"] == [k]
+
+
+def test_cli_report_says_the_models_were_faked(cli_runs: Any, capsys) -> None:
+    for _, result in cli_runs.values():
+        assert result["mode"] == "mock"
+        assert set(result["config"]["model_calls"].values()) == {"faked"}
+        controls = result["controls"]
+        assert re.fullmatch(r"[0-9a-f]{64}", controls["corpus_sha256"])
+        assert re.fullmatch(r"[0-9a-f]{64}", controls["prompt_sha256"])
+        assert "integration-fake" in controls["embedding_fingerprint"]
+    assert main(["compare", *(str(path) for path, _ in cli_runs.values())]) == 0
+    out = capsys.readouterr().out
+    assert "MOCK" in out and "Model calls: faked / faked" in out
+    assert "NOT A CONTROLLED COMPARISON" not in out
+
+
+def test_cli_components_run_with_fake_models(
+    parts: Any, store: Path, tmp_path: Path, capsys
 ) -> None:
-    if (REPO_ROOT / "src" / "retrieval.py").exists():
-        pytest.skip("real retriever present; this would start a live run")
-    out = tmp_path / "components_k3.json"
-    assert main(["components", "--k", "3", "--out", str(out)]) == 1
-    assert "not on this branch" in capsys.readouterr().err
-    assert not out.exists()
+    models = {k: v for k, v in _fake_models(parts).items()
+              if k in ("embeddings", "worker_model")}  # fmt: skip
+    paths = []
+    for k in (3, 5):
+        paths.append(str(tmp_path / f"components_k{k}.json"))
+        args = ["components", "--k", str(k), "--out", paths[-1], "--store", str(store)]
+        assert main(args, models=models) == 0
+        result = json.loads(Path(paths[-1]).read_text(encoding="utf-8"))
+        assert result["mode"] == "mock"
+        assert {len(r["retrieved_ids"]) for r in result["questions"]} == {k}
+        # A fake worker's calls cannot be seen, so its usage is not a known zero.
+        assert result["usage"]["chat"]["questions"]["unknown"] == 12
+    assert main(["compare", *paths]) == 0
+    assert "Model calls: faked / faked" in capsys.readouterr().out
+
+
+def test_missing_store_stops_before_any_model_call(
+    parts: Any, offline: Any, tmp_path: Path, capsys
+) -> None:
+    models = _fake_models(parts)
+    out, missing = tmp_path / "x.json", tmp_path / "never-ingested"
+    args = ["scenarios", "--k", "3", "--out", str(out), "--store", str(missing)]
+    assert main(args, models=models) == 1
+    assert "python -m src.ingest" in capsys.readouterr().err
+    assert models["embeddings"].inputs == []
+    assert not out.exists() and not missing.exists()
+
+
+def test_an_unknown_fault_is_an_error_not_a_normal_run(
+    parts: Any, tmp_path: Path
+) -> None:
+    path = _only(tmp_path, "TS-06")
+    path.write_text(path.read_text("utf-8").replace("OSError", "typo"), "utf-8")
+    with pytest.raises(ValueError, match="typo"):
+        evaluate_scenarios(3, models=_fake_models(parts), scenarios_path=path)
+
+
+# Real model objects, with only the request to AWS replaced
+
+
+@pytest.fixture
+def real_models(
+    parts: Any, offline: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> list[str]:
+    """No model is replaced; each one's transport returns a canned reply instead.
+
+    Returns the name of the transport for every request made.
+    """
+    from langchain_aws import BedrockEmbeddings, ChatBedrockConverse
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    config = tmp_path / "aws-config"
+    config.write_text(
+        "[profile offline]\naws_access_key_id = test\naws_secret_access_key = test\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("AWS_PROFILE", "offline")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    requests: list[str] = []
+
+    def embed(name: str, texts: list[str]) -> list[list[float]]:
+        requests.append(name)
+        return [parts.FakeEmbeddings._vector(text) for text in texts]
+
+    def chat(self: Any, messages: Any, *args: Any, **kwargs: Any) -> ChatResult:
+        requests.append("worker")
+        meal = "limit" in messages[-1].content.lower()
+        args_out = (
+            {"answer": "The limit is CAD 40 per meal.", "sources": ["POL-001"],
+             "supported": True}
+            if meal
+            else {"answer": "I do not know", "sources": [], "supported": False}
+        )  # fmt: skip
+        message = _reply(True)
+        message.tool_calls = [{"name": "WorkerOutput", "args": args_out, "id": "1"}]
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    def client(name: str, reply: Callable[..., Any]) -> Callable[..., None]:
+        def answer(payload: dict[str, Any]) -> Any:
+            requests.append(name)
+            return reply(payload)
+
+        def init(self: Any, client: Any = None) -> None:
+            self._client = client or parts.FakeConverse(answer)
+
+        return init
+
+    monkeypatch.setattr(
+        BedrockEmbeddings, "embed_query", lambda self, text: embed("query", [text])[0]
+    )
+    monkeypatch.setattr(
+        BedrockEmbeddings, "embed_documents", lambda self, texts: embed("corpus", texts)
+    )
+    monkeypatch.setattr(ChatBedrockConverse, "_generate", chat)
+    monkeypatch.setattr(
+        parts.BedrockClassifier, "__init__", client("classifier", _route)
+    )
+    monkeypatch.setattr(parts.BedrockReviewer, "__init__", client("reviewer", _review))
+    return requests
+
+
+@pytest.fixture
+def titan_store(parts: Any, real_models: list[str], tmp_path: Path) -> Path:
+    path = tmp_path / "titan-chroma"
+    parts.ingest(persist_dir=path)
+    real_models.clear()
+    return path
+
+
+def _only(tmp_path: Path, *ids: str) -> Path:
+    cases = json.loads(DEFAULT_SCENARIOS_PATH.read_text(encoding="utf-8"))
+    return _write(tmp_path / "some.json", [c for c in cases if c["id"] in ids])
+
+
+def test_deliberate_faults_do_not_make_a_report_mock(
+    real_models: list[str], titan_store: Path, tmp_path: Path
+) -> None:
+    result = evaluate_scenarios(
+        3, store=titan_store, scenarios_path=_only(tmp_path, "TS-06", "TS-07")
+    )
+    assert result["mode"] == "integrated"
+    assert set(result["config"]["model_calls"].values()) == {"real"}
+    assert result["injected_faults"] == [
+        {"scenario": "TS-06", "fault": "lookup_claim raises OSError",
+         "adapter": "lookup_claim", "fired": 1},
+        {"scenario": "TS-07", "fault": "first draft incorrect; second corrected",
+         "adapter": "generate_answer", "fired": 1},
+        {"scenario": "TS-07-repeat", "fault": "both drafts incorrect",
+         "adapter": "generate_answer", "fired": 2},
+    ]  # fmt: skip
+    assert result["metrics"]["scenario_pass"] == {"num": 2, "den": 2}
+    assert real_models.count("worker") == 1  # only TS-07's corrected draft
+
+    table, _ = compare_table(result, result)
+    assert "MOCK" not in table and "Model calls: real / real" in table
+    assert "TS-06 (lookup_claim raises OSError)" in table
+
+
+@pytest.mark.parametrize("piece", list(MODEL_PIECES))
+def test_replacing_any_one_model_makes_a_report_mock(
+    parts: Any, real_models: list[str], titan_store: Path, tmp_path: Path, piece: str
+) -> None:
+    replacement = _fake_models(parts)[piece]
+    if piece == "embeddings":
+        # The store only accepts the embedder it was built with.
+        titan_store = tmp_path / "fake-chroma"
+        parts.ingest(persist_dir=titan_store, embeddings=replacement)
+    result = evaluate_scenarios(
+        3, models={piece: replacement}, store=titan_store,
+        scenarios_path=_only(tmp_path, "TS-06"),
+    )  # fmt: skip
+    assert result["mode"] == "mock"
+    calls = result["config"]["model_calls"]
+    assert {name for name, kind in calls.items() if kind == "faked"} == {
+        "overall", MODEL_PIECES[piece],
+    }  # fmt: skip
+
+
+def test_real_worker_reports_usage_and_its_settings(
+    real_models: list[str], titan_store: Path
+) -> None:
+    result = evaluate_components(3, store=titan_store, rates=TEST_RATES)
+    assert result["mode"] == "live"
+    assert result["usage"]["chat"]["questions"]["reported"] == 12
+    assert result["usage"]["chat"]["input_tokens"] == 1200
+    assert result["config"]["chat_model_id"] == "amazon.nova-lite-v1:0"
+    assert result["controls"]["generation_settings"]["worker"]["temperature"] == 0
+
+
+def test_real_changes_to_each_control_are_detected(
+    parts: Any, real_models: list[str], titan_store: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from src import evaluate, prompts, rag, reviewer
+
+    def controls(store: Path = titan_store, **models: Any) -> dict[str, Any]:
+        return evaluate._collect_controls(models, store, tuple(MODEL_PIECES))[0]
+
+    def changed(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
+        return {key for key in before if before[key] != after[key]}
+
+    baseline = controls()
+    assert changed(baseline, controls()) == set()
+
+    policies = json.loads((REPO_ROOT / "data/policies.json").read_text("utf-8"))
+    policies[0]["content"] += " Changed."
+    corpus = _write(tmp_path / "policies.json", policies)
+    parts.ingest(corpus, tmp_path / "other-chroma")
+    assert changed(baseline, controls(tmp_path / "other-chroma")) == {"corpus_sha256"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prompts, "format_feedback", lambda feedback: "changed")
+        assert changed(baseline, controls()) == {"prompt_sha256"}
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewer, "REVIEWER_SYSTEM_PROMPT", "changed")
+        assert changed(baseline, controls()) == {"prompt_sha256"}
+    with monkeypatch.context() as patch:
+        real = rag.ChatBedrockConverse
+        patch.setattr(
+            rag, "ChatBedrockConverse", lambda **kw: real(**{**kw, "temperature": 0.7})
+        )
+        assert changed(baseline, controls()) == {"generation_settings"}
+
+    fake = parts.FakeEmbeddings()
+    parts.ingest(persist_dir=tmp_path / "fake-chroma", embeddings=fake)
+    other = controls(tmp_path / "fake-chroma", embeddings=fake)
+    assert changed(baseline, other) == {"embedding_fingerprint"}

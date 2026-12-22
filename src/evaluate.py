@@ -4,8 +4,10 @@ Only ``k`` changes between variants. The labelled inputs, the corpus, the models
 the prompt, ``facts={}`` and ``feedback=""`` stay fixed. The real retriever,
 answer generator and graph are imported lazily, only when a real evaluation
 runs, so importing this module makes no network calls and needs none of them.
-Results from injected fakes are labelled ``mode: "mock"``. Usage or rates that
-were not observed are reported as ``"unavailable"``, never as zero.
+Replacing a model with a fake labels the result ``mode: "mock"``; the deliberate
+TS-06 and TS-07 faults do not. Usage or rates that were not observed are reported
+as ``"unavailable"``, never as zero. ``compare`` refuses to call two results a
+controlled comparison unless every recorded control matches.
 """
 
 import argparse
@@ -21,19 +23,38 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
-from importlib import metadata
+from decimal import Decimal
+from functools import partial
+from importlib import import_module, metadata
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
-from langchain_core.callbacks import get_usage_metadata_callback
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.outputs import LLMResult
+from langchain_core.tracers.context import register_configure_hook
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QUESTIONS_PATH = REPO_ROOT / "tests" / "fixtures" / "retrieval_questions.json"
 DEFAULT_SCENARIOS_PATH = REPO_ROOT / "tests" / "fixtures" / "scenarios.json"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 UNAVAILABLE = "unavailable"
+MOCK = "mock"
+NOT_RECORDED = "not recorded"
+NOT_CONTROLLED = "NOT A CONTROLLED COMPARISON"
+AWS_SETTINGS = ("AWS_PROFILE", "AWS_REGION")
+# build_adapters argument -> name in the report. Replacing one of these four with a
+# fake is the only thing that makes an integrated report "mock".
+MODEL_PIECES = {
+    "classifier": "classifier",
+    "embeddings": "embeddings",
+    "worker_model": "worker",
+    "reviewer": "reviewer",
+}
+COMPONENT_PIECES = ("embeddings", "worker_model")
 UNSUPPORTED_ANSWER = "I do not know"
 EMBEDDING_ESTIMATE_LABEL = "estimate: ceil(characters / 4) per query; not observed"
 GRAPH_DEFAULT_K = 3  # the k Achint's retrieval node passes; the variant k overrides it
@@ -43,11 +64,12 @@ _NEGATION = ("no", "not", "never")
 # supported question maps to groups of alternative terms, built from the question
 # and its expected_answer. Every group needs at least one whole-word,
 # case-insensitive match. Unsupported questions (Q12) need the exact refusal.
+# Numeric limits are not keywords: EXACT_NUMBERS compares their parsed values.
 KEY_TERMS: dict[str, tuple[tuple[str, ...], ...]] = {
-    "Q01": (("40",),),
-    "Q02": (("200",),),
+    "Q01": (),
+    "Q02": (),
     "Q03": (("yes", "all", "every", "each", "regardless"),),
-    "Q04": (("30",), ("included", "inclusive", "including", "within")),
+    "Q04": (("included", "inclusive", "including", "within"),),
     "Q05": (("not", "no", "prohibited"),),
     "Q06": (_NEGATION,),
     "Q07": (("escalate", "escalated", "escalates", "escalation", "manual review"),),
@@ -55,6 +77,13 @@ KEY_TERMS: dict[str, tuple[tuple[str, ...], ...]] = {
     "Q09": (_NEGATION,),
     "Q10": (_NEGATION, ("simulated", "simulation", "simulate")),
     "Q11": (("transport", "transportation"),),
+}
+# Every CAD amount (or day count) in the answer must equal this value, and the
+# answer must give at least one.
+EXACT_NUMBERS: dict[str, tuple[str, Decimal]] = {
+    "Q01": ("cad", Decimal(40)),
+    "Q02": ("cad", Decimal(200)),
+    "Q04": ("days", Decimal(30)),
 }
 # Yes/no questions also fail when the answer opens with the opposite word.
 OPPOSITE_OPENER: dict[str, str] = {
@@ -65,6 +94,18 @@ OPPOSITE_OPENER: dict[str, str] = {
     "Q08": "yes",
     "Q09": "yes",
     "Q10": "yes",
+}
+CONTROL_LABELS = {
+    "corpus_sha256": "corpus",
+    "prompt_sha256": "prompts",
+    "embedding_fingerprint": "embedding fingerprint",
+    "generation_settings": "generation settings",
+}
+CONFIG_LABELS = {
+    "chat_model_id": "chat model",
+    "embedding_model_id": "embedding model",
+    "region": "region",
+    "model_calls": "real or faked models",
 }
 _SCENARIO_CHECKED = frozenset(
     {
@@ -85,8 +126,8 @@ Retrieve = Callable[..., Any]
 Generate = Callable[..., Any]
 
 
-class NotWiredError(RuntimeError):
-    """A real integration dependency is not wired into this runner yet."""
+class SetupError(RuntimeError):
+    """The run cannot start. The message is safe to print: no values or details."""
 
 
 class MalformedOutputError(ValueError):
@@ -106,8 +147,11 @@ class Rates:
         date.fromisoformat(self.rate_date)
         for name in ("nova_input_per_1k", "nova_output_per_1k", "titan_per_1k"):
             value = getattr(self, name)
-            if not isinstance(value, (int, float)) or value < 0 or math.isnan(value):
-                raise ValueError(f"{name} must be a non-negative number")
+            # bool is an int subclass, so True would otherwise be a rate of 1.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite, non-negative number")
 
 
 # ---------------------------------------------------------------- helpers
@@ -123,7 +167,13 @@ def format_ratio(metric: Mapping[str, int]) -> str:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # Git may check the same file out with CRLF or LF; that is not a difference.
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _sha256_json(value: object) -> str:
+    text = json.dumps(value, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _display_path(path: Path) -> str:
@@ -220,14 +270,69 @@ def _check_answer(raw: object) -> dict[str, Any]:
     }
 
 
-def _usage_totals(usage: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, int]]:
-    return {
-        model: {
-            key: int(counts.get(key, 0))
-            for key in ("input_tokens", "output_tokens", "total_tokens")
-        }
-        for model, counts in usage.items()
-    }
+class _CallTracker(BaseCallbackHandler):
+    """Counts model calls and the ones that reported usage.
+
+    LangChain's own usage callback cannot show that a call reported nothing, and
+    it drops usage that has no model name.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self.started = 0
+        self.reported = 0
+        self.by_model: dict[str, dict[str, int]] = {}
+
+    def _start(self) -> None:
+        with self._lock:
+            self.started += 1
+
+    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        self._start()
+
+    def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+        self._start()
+
+    def on_llm_end(self, response: LLMResult, **kwargs: Any) -> None:
+        for generation in (g for group in response.generations for g in group):
+            message = getattr(generation, "message", None)
+            usage = getattr(message, "usage_metadata", None)
+            if not usage:
+                continue
+            counts = {
+                key: int(usage[key])
+                for key in ("input_tokens", "output_tokens", "total_tokens")
+            }
+            name = message.response_metadata.get("model_name") if message else None
+            with self._lock:
+                self.reported += 1
+                _add_counts(self.by_model, str(name or "unnamed model"), counts)
+            return
+
+
+_TRACKER: ContextVar[_CallTracker | None] = ContextVar(
+    "exp04_call_tracker", default=None
+)
+register_configure_hook(_TRACKER, inheritable=True)
+
+
+def _add_counts(
+    totals: dict[str, dict[str, int]], model: str, counts: Mapping[str, int]
+) -> None:
+    total = totals.setdefault(model, dict.fromkeys(counts, 0))
+    for key, value in counts.items():
+        total[key] += value
+
+
+def _question_usage(tracker: _CallTracker | None, zero_is_known: bool) -> str:
+    """ "reported", "known_zero" (no model call was made) or "unknown"."""
+    if tracker is None:
+        return "known_zero"
+    if tracker.started > tracker.reported:
+        return "unknown"
+    if tracker.started:
+        return "reported"
+    return "known_zero" if zero_is_known else "unknown"
 
 
 def estimate_embedding_tokens(texts: list[str]) -> int:
@@ -240,25 +345,35 @@ def compute_cost(
     output_tokens: int | str,
     embedding_tokens_estimate: int,
     rates: Rates | None,
+    *,
+    observed: tuple[int | str, int | str] | None = None,
 ) -> dict[str, Any]:
-    """Tokens x USD-per-1K rates. Missing rates or usage stay "unavailable"."""
+    """Tokens x USD-per-1K rates. Missing rates or usage stay "unavailable".
+
+    ``observed`` holds the tokens that were reported when the run total is unknown.
+    They are priced as a subtotal only, never as the cost of the run.
+    """
     if rates is None:
         return {
             "rate_date": UNAVAILABLE,
             "chat_usd": UNAVAILABLE,
+            "chat_usd_observed_subtotal": UNAVAILABLE,
             "embedding_usd_estimate": UNAVAILABLE,
             "total_usd_including_estimate": UNAVAILABLE,
         }
-    embedding = embedding_tokens_estimate / 1000 * rates.titan_per_1k
-    if isinstance(input_tokens, int) and isinstance(output_tokens, int):
-        chat: float | str = round(
-            input_tokens / 1000 * rates.nova_input_per_1k
-            + output_tokens / 1000 * rates.nova_output_per_1k,
+
+    def chat_cost(tokens_in: int | str, tokens_out: int | str) -> float | None:
+        if not isinstance(tokens_in, int) or not isinstance(tokens_out, int):
+            return None
+        return round(
+            tokens_in / 1000 * rates.nova_input_per_1k
+            + tokens_out / 1000 * rates.nova_output_per_1k,
             8,
         )
-        total: float | str = round(float(chat) + embedding, 8)
-    else:
-        chat = total = UNAVAILABLE
+
+    embedding = embedding_tokens_estimate / 1000 * rates.titan_per_1k
+    chat = chat_cost(input_tokens, output_tokens)
+    subtotal = chat_cost(*(observed or (input_tokens, output_tokens)))
     return {
         "rate_date": rates.rate_date,
         "rates_usd_per_1k": {
@@ -266,38 +381,234 @@ def compute_cost(
             "nova_output": rates.nova_output_per_1k,
             "titan": rates.titan_per_1k,
         },
-        "chat_usd": chat,
+        "chat_usd": UNAVAILABLE if chat is None else chat,
+        "chat_usd_observed_subtotal": UNAVAILABLE if subtotal is None else subtotal,
         "embedding_usd_estimate": round(embedding, 8),
-        "total_usd_including_estimate": total,
+        "total_usd_including_estimate": (
+            UNAVAILABLE if chat is None else round(chat + embedding, 8)
+        ),
     }
+
+
+# -------------------------------------------------------- exact numbers
+
+_NUM = r"(?:\d[\d,]*+(?:\.\d++)?+|\.\d++)"
+_TO = r"\s*(?:[-\u2013\u2014]|\b(?:to|or|and)\b)\s*"
+_CODES = "CAD|USD|EUR|GBP|AUD"
+_BEFORE = rf"(?<![A-Za-z])(?:[A-Za-z]{{0,3}}\$|(?:{_CODES})(?![A-Za-z])(?:\s*\$)?|[\u20ac\u00a3])"
+_AFTER = (
+    rf"\s*(?:(?:{_CODES}|(?:Canadian\s+|US\s+)?dollars?)(?![A-Za-z])|[$\u20ac\u00a3])"
+    r"(?!\s*\$?\s*\d)"
+)
+_NOT_MONEY = r"(?!\s*-?\s*(?:days?|nights?|meals?|months?|hours?|km|%))"
+_AMOUNT = re.compile(
+    rf"(?P<before>{_BEFORE}(?=\s*-?[\d.]))\s*(?P<first>-?{_NUM})(?P<unit>[A-Za-z]*)"
+    rf"(?:{_TO}(?P<second>{_NUM}){_NOT_MONEY})?(?P<after>{_AFTER})?"
+    rf"|(?<![\w.,-])(?:(?P<low>{_NUM}){_TO})?(?P<only>-?{_NUM})(?P<suffix>{_AFTER})",
+    re.IGNORECASE,
+)
+_DAYS = re.compile(
+    rf"\bdays?\s*(?P<first>{_NUM})(?:{_TO}(?P<second>{_NUM}))?"
+    rf"|(?<![\w.,-])(?:(?P<low>{_NUM}){_TO})?(?P<only>{_NUM})"
+    r"(?:st|nd|rd|th)?[\s-]*(?:calendar\s+)?days?\b",
+    re.IGNORECASE,
+)
+_CAD_MARKS = frozenset(
+    {"", "$", "c$", "ca$", "cad$", "cad", "dollar", "dollars"}
+    | {"canadiandollar", "canadiandollars"}
+)
+
+
+def _numbers(match: re.Match[str], names: Sequence[str]) -> list[Decimal]:
+    return [Decimal(match[n].replace(",", "")) for n in names if match[n]]
+
+
+def _cad_amounts(text: str) -> list[Decimal | None]:
+    """Every money amount in the text; None for another currency or a bad number."""
+    amounts: list[Decimal | None] = []
+    for match in _AMOUNT.finditer(re.sub(r"[*_`\\]", "", text)):
+        marks = (
+            "".join((match[n] or "").split()) for n in ("before", "after", "suffix")
+        )
+        is_cad = all(mark.casefold() in _CAD_MARKS for mark in marks)
+        if not is_cad or (match["unit"] or "").casefold() not in ("", "cad"):
+            amounts.append(None)
+        else:
+            amounts.extend(_numbers(match, ("first", "second", "low", "only")))
+    return amounts
+
+
+def _day_counts(text: str) -> list[Decimal | None]:
+    text = re.sub(r"[*_`\\]", "", text)
+    names = ("first", "second", "low", "only")
+    return [n for match in _DAYS.finditer(text) for n in _numbers(match, names)]
+
+
+def _only_number(text: str, unit: str, expected: Decimal) -> bool:
+    """True when the text gives the expected number and no other one of its unit."""
+    found = _cad_amounts(text) if unit == "cad" else _day_counts(text)
+    return bool(found) and all(number == expected for number in found)
+
+
+# ------------------------------------------------------------- controls
+# Teammates' modules are loaded by name, only when a real run starts, because they
+# are not on this branch yet.
+
+
+class _RequestProbe:
+    """Takes the place of a Bedrock client to record a request; nothing is sent."""
+
+    class Recorded(Exception):
+        pass
+
+    def __init__(self) -> None:
+        self.request: dict[str, Any] = {}
+
+    def converse(self, **request: Any) -> None:
+        self.request = request
+        raise self.Recorded
+
+
+def _recorded_request(call: Callable[[_RequestProbe], object]) -> dict[str, Any]:
+    probe = _RequestProbe()
+    try:
+        call(probe)
+    except _RequestProbe.Recorded:
+        pass
+    if not probe.request:
+        raise SetupError("A model request could not be recorded.")
+    return probe.request
+
+
+def _worker_prompt() -> dict[str, Any]:
+    """The worker prompt with fixed sample values, so formatting changes count too."""
+    prompts, rag = import_module("src.prompts"), import_module("src.rag")
+    sample = {"id": "POL-000", "chunk_id": "c", "category": "meal", "content": "<x>"}
+    rendered = [
+        [
+            [message.type, message.content]
+            for message in prompts.WORKER_PROMPT.invoke(
+                {
+                    "request": prompts.format_request("<request>"),
+                    "policies": prompts.format_policies(documents),
+                    "facts": prompts.format_facts(facts),
+                    "feedback": prompts.format_feedback(feedback),
+                }
+            ).to_messages()
+        ]
+        for documents, facts, feedback in (
+            ([sample, sample], {"claim_id": "EXP000"}, "<feedback>"),
+            ([], {}, ""),
+        )
+    ]
+    return {"messages": rendered, "tool": rag._worker_tool()}
+
+
+def _worker_settings() -> dict[str, Any]:
+    """Read from the model object the worker builds; building it calls nothing."""
+    binding = import_module("src.rag")._default_model().first
+    model = binding.bound
+    return {
+        "model_id": model.model_id,
+        "temperature": model.temperature,
+        "max_tokens": model.max_tokens,
+        "top_p": model.top_p,
+        "stop_sequences": model.stop_sequences,
+        "additional_model_request_fields": model.additional_model_request_fields,
+        "tool_choice": binding.kwargs.get("tool_choice"),
+    }
+
+
+def _store_sha256(store: Path | None, embeddings: Any) -> str:
+    """Hash the chunks the run will search, which may differ from policies.json."""
+    ingest = import_module("src.ingest")
+    with ingest.open_store(store, None, embeddings, create=False) as chroma:
+        found = chroma.get(include=["documents", "metadatas"])
+    chunks = zip(found["ids"], found["documents"], found["metadatas"], strict=True)
+    return _sha256_json(sorted(chunks, key=lambda chunk: str(chunk[0])))
+
+
+def _faked_pieces(models: Mapping[str, Any], pieces: Sequence[str]) -> set[str]:
+    unknown = sorted(set(models) - set(pieces))
+    if unknown:
+        raise ValueError(f"models can replace only {list(pieces)}, not {unknown}")
+    return {piece for piece in pieces if models.get(piece) is not None}
+
+
+def _model_calls(faked: set[str], pieces: Sequence[str]) -> dict[str, str]:
+    return {"overall": "faked" if faked else "real"} | {
+        MODEL_PIECES[p]: "faked" if p in faked else "real" for p in pieces
+    }
+
+
+def _collect_controls(
+    models: Mapping[str, Any], store: Path | None, pieces: Sequence[str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return (controls, model config) before any model call is made."""
+    ingest = import_module("src.ingest")
+    faked = _faked_pieces(models, pieces)
+    missing = [name for name in AWS_SETTINGS if not os.environ.get(name, "").strip()]
+    if missing and len(faked) < len(pieces):
+        raise SetupError(f"Set {' and '.join(missing)} to use Bedrock.")
+    sample = "sample request"
+    try:
+        embeddings = models.get("embeddings")
+        if embeddings is None:
+            embeddings = ingest.get_embeddings()
+        prompts: dict[str, Any] = {"worker": _worker_prompt()}
+        settings: dict[str, Any] = {
+            "worker": MOCK if "worker_model" in faked else _worker_settings()
+        }
+        if "classifier" in pieces:
+            classifier = import_module("src.classifier").BedrockClassifier
+            reviewer = import_module("src.reviewer").BedrockReviewer
+            history = [{"role": "user", "content": sample}]
+            requests = {
+                "classifier": _recorded_request(
+                    lambda client: classifier(client).classify(history)
+                ),
+                "reviewer": _recorded_request(
+                    lambda client: reviewer(client).review({"request": sample})
+                ),
+            }
+            for name, request in requests.items():
+                generation = {
+                    "model_id": request.pop("modelId"),
+                    "inference": request.pop("inferenceConfig"),
+                }
+                settings[name] = MOCK if name in faked else generation
+                prompts[name] = request
+        controls = {
+            "corpus_sha256": _store_sha256(store, embeddings),
+            "prompt_sha256": _sha256_json(prompts),
+            "embedding_fingerprint": ingest.embedding_fingerprint(embeddings),
+            "generation_settings": settings,
+        }
+    except (ImportError, SetupError):
+        raise
+    except Exception as exc:
+        # Only the store's fixed guidance is safe to show.
+        fallback = f"The experiment controls could not be read ({type(exc).__name__})."
+        raise SetupError(getattr(exc, "guidance", fallback)) from exc
+    worker = settings["worker"]
+    return controls, {
+        "chat_model_id": MOCK if worker == MOCK else worker["model_id"],
+        "embedding_model_id": (
+            MOCK if "embeddings" in faked else ingest.EMBEDDING_MODEL_ID
+        ),
+        "region": MOCK if len(faked) == len(pieces) else os.environ["AWS_REGION"],
+        "model_calls": _model_calls(faked, pieces),
+    }
+
+
+def _mock_controls(pieces: Sequence[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """For fully injected callables, which use no corpus, prompt or model."""
+    controls = dict.fromkeys(CONTROL_LABELS, MOCK)
+    models = dict.fromkeys(("chat_model_id", "embedding_model_id", "region"), MOCK)
+    return dict(controls), {**models, "model_calls": _model_calls(set(pieces), pieces)}
 
 
 # ------------------------------------------------------------ components
-
-
-def _default_retrieve() -> Retrieve:
-    from src.retrieval import retrieve_documents
-
-    retrieve: Retrieve = retrieve_documents
-    return retrieve
-
-
-def _default_generate() -> Generate:
-    from src.rag import generate_answer
-
-    generate: Generate = generate_answer
-    return generate
-
-
-def _live_models() -> dict[str, str]:
-    from src.ingest import EMBEDDING_MODEL_ID
-    from src.rag import MODEL_ID
-
-    return {
-        "chat_model_id": MODEL_ID,
-        "embedding_model_id": EMBEDDING_MODEL_ID,
-        "region": os.environ.get("AWS_REGION") or "unset",
-    }
 
 
 def load_questions(path: Path) -> list[dict[str, Any]]:
@@ -338,6 +649,9 @@ def _answer_correct(question: Mapping[str, Any], answer: Mapping[str, Any]) -> b
     opener = OPPOSITE_OPENER.get(question["id"])
     if opener and re.match(rf"\W*{opener}\b", text):
         return False
+    exact = EXACT_NUMBERS.get(question["id"])
+    if exact and not _only_number(answer["answer"], *exact):
+        return False
     return all(
         any(_has_term(text, term) for term in group)
         for group in KEY_TERMS[question["id"]]
@@ -353,8 +667,14 @@ def _grounded(question: Mapping[str, Any], answer: Mapping[str, Any]) -> bool:
 
 
 def _evaluate_question(
-    question: Mapping[str, Any], k: int, retrieve: Retrieve, generate: Generate
+    question: Mapping[str, Any],
+    k: int,
+    retrieve: Retrieve,
+    generate: Generate,
+    *,
+    calls_visible: bool,
 ) -> tuple[dict[str, Any], dict[str, float], dict[str, dict[str, int]]]:
+    """``calls_visible``: a model call by ``generate`` always reaches the tracker."""
     expected = list(question["expected_source_ids"])
     record: dict[str, Any] = {
         "id": question["id"],
@@ -370,10 +690,12 @@ def _evaluate_question(
         "citation_valid": None,
         "answer_correct": None,
         "grounded_pass": False,
+        "usage": _question_usage(None, True),
+        "model_calls_started": 0,
+        "model_calls_with_usage": 0,
         "failure": None,
     }
     timing: dict[str, float] = {}
-    usage: dict[str, dict[str, int]] = {}
 
     started = time.perf_counter()
     try:
@@ -382,27 +704,32 @@ def _evaluate_question(
     except Exception as exc:
         timing["retrieve_ms"] = (time.perf_counter() - started) * 1000
         record["failure"] = _failure("retrieve", exc)
-        return record, timing, usage
+        return record, timing, {}  # The model was never called: a known zero.
     timing["retrieve_ms"] = (time.perf_counter() - started) * 1000
     record["retrieved_ids"] = retrieved
     found = len(set(expected) & set(retrieved))
     record["recall"] = _ratio(found, len(expected))
     record["hit"] = bool(expected) and found == len(set(expected))
 
+    tracker = _CallTracker()
     started = time.perf_counter()
     try:
-        with get_usage_metadata_callback() as callback:
-            try:
-                raw = generate(question["question"], docs, {}, "")
-            finally:
-                usage = _usage_totals(callback.usage_metadata)
+        token = _TRACKER.set(tracker)
+        try:
+            raw = generate(question["question"], docs, {}, "")
+        finally:
+            _TRACKER.reset(token)
+            # The worker answers without a model call when there is no evidence.
+            record["usage"] = _question_usage(tracker, calls_visible or not docs)
+            record["model_calls_started"] = tracker.started
+            record["model_calls_with_usage"] = tracker.reported
         answer = _check_answer(raw)
     except Exception as exc:
         timing["generate_ms"] = (time.perf_counter() - started) * 1000
         record["failure"] = _failure("generate", exc)
         if _is_citation_error(exc):
             record["citation_valid"] = False
-        return record, timing, usage
+        return record, timing, tracker.by_model
     timing["generate_ms"] = (time.perf_counter() - started) * 1000
     record.update(answer)
     record["citation_valid"] = set(answer["sources"]) <= set(retrieved)
@@ -412,7 +739,7 @@ def _evaluate_question(
         and _grounded(question, answer)
         and record["answer_correct"]
     )
-    return record, timing, usage
+    return record, timing, tracker.by_model
 
 
 def evaluate_components(
@@ -420,40 +747,52 @@ def evaluate_components(
     *,
     retrieve: Retrieve | None = None,
     generate: Generate | None = None,
+    models: Mapping[str, Any] | None = None,
+    store: Path | None = None,
     questions_path: str | Path | None = None,
     rates: Rates | None = None,
 ) -> dict[str, Any]:
-    """Score retrieval and grounded answers on the labelled questions at one k."""
+    """Score retrieval and grounded answers on the labelled questions at one k.
+
+    ``models`` replaces ``embeddings`` or ``worker_model`` and keeps the real
+    retriever and worker. ``retrieve`` and ``generate`` replace those completely.
+    """
     if type(k) is not int or k < 1:
         raise ValueError(f"k must be a positive integer, got {k!r}")
-    live = retrieve is None and generate is None
-    retrieve = retrieve or _default_retrieve()
-    generate = generate or _default_generate()
+    if (retrieve is None) != (generate is None):
+        raise ValueError("pass both retrieve= and generate=, or neither")
     path = Path(questions_path) if questions_path else DEFAULT_QUESTIONS_PATH
     questions = load_questions(path)
-    models = (
-        _live_models()
-        if live
-        else {"chat_model_id": "mock", "embedding_model_id": "mock", "region": "mock"}
-    )
+    models = models or {}
+    calls_visible = False
+    if retrieve is None or generate is None:
+        retrieval, rag = import_module("src.retrieval"), import_module("src.rag")
+        retrieve = partial(
+            retrieval.retrieve_documents,
+            persist_dir=store,
+            embeddings=models.get("embeddings"),
+        )
+        generate = partial(rag.generate_answer, model=models.get("worker_model"))
+        calls_visible = models.get("worker_model") is None
+        controls, config = _collect_controls(models, store, COMPONENT_PIECES)
+    else:
+        controls, config = _mock_controls(COMPONENT_PIECES)
+    live = config["model_calls"]["overall"] == "real"
     run = _run_block(path, len(questions))
 
     records: list[dict[str, Any]] = []
     per_question_timing: dict[str, dict[str, float]] = {}
     usage_by_model: dict[str, dict[str, int]] = {}
-    with_usage = 0
     for question in questions:
-        record, timing, usage = _evaluate_question(question, k, retrieve, generate)
+        record, timing, usage = _evaluate_question(
+            question, k, retrieve, generate, calls_visible=calls_visible
+        )
         records.append(record)
         per_question_timing[record["id"]] = {
             key: round(value, 1) for key, value in timing.items()
         }
-        if usage:
-            with_usage += 1
         for model, counts in usage.items():
-            total = usage_by_model.setdefault(model, dict.fromkeys(counts, 0))
-            for key, value in counts.items():
-                total[key] += value
+            _add_counts(usage_by_model, model, counts)
 
     supported = [r for r in records if r["expected_supported"]]
     unsupported = [r for r in records if not r["expected_supported"]]
@@ -491,23 +830,31 @@ def evaluate_components(
         },
     }
 
-    if usage_by_model:
-        input_tokens: int | str = sum(
-            c["input_tokens"] for c in usage_by_model.values()
+    usage_states = {
+        state: sum(r["usage"] == state for r in records)
+        for state in ("reported", "known_zero", "unknown")
+    }
+    complete = usage_states["unknown"] == 0
+    observed: tuple[int | str, int | str] = (UNAVAILABLE, UNAVAILABLE)
+    if usage_by_model or complete:
+        observed = (
+            sum(c["input_tokens"] for c in usage_by_model.values()),
+            sum(c["output_tokens"] for c in usage_by_model.values()),
         )
-        output_tokens: int | str = sum(
-            c["output_tokens"] for c in usage_by_model.values()
-        )
-    else:
-        input_tokens = output_tokens = UNAVAILABLE
+    input_tokens, output_tokens = observed if complete else (UNAVAILABLE, UNAVAILABLE)
     embedding_estimate = estimate_embedding_tokens([q["question"] for q in questions])
     usage_block = {
         "chat": {
-            "source": "observed via langchain_core get_usage_metadata_callback",
-            "by_model": usage_by_model or UNAVAILABLE,
+            "source": "observed per model call through a LangChain callback",
+            "complete": complete,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
-            "questions_with_usage": _ratio(with_usage, len(records)),
+            "observed_subtotal": {
+                "input_tokens": observed[0],
+                "output_tokens": observed[1],
+                "by_model": usage_by_model or ({} if complete else UNAVAILABLE),
+            },
+            "questions": usage_states,
         },
         "embedding": {
             "tokens_observed": UNAVAILABLE,
@@ -521,14 +868,17 @@ def evaluate_components(
     return {
         "kind": "components",
         "schema_version": SCHEMA_VERSION,
-        "mode": "live" if live else "mock",
+        "mode": "live" if live else MOCK,
         "k": k,
         "run": run,
-        "config": models
+        "controls": controls,
+        "config": config
         | {"category": None, "facts": {}, "feedback": "", "retrieval_k": k},
         "metrics": metrics,
         "usage": usage_block,
-        "cost": compute_cost(input_tokens, output_tokens, embedding_estimate, rates),
+        "cost": compute_cost(
+            input_tokens, output_tokens, embedding_estimate, rates, observed=observed
+        ),
         "timing": {
             "retrieve": _latency_summary(
                 [
@@ -595,22 +945,68 @@ def _count_rows(path: Path) -> int:
         return sum(1 for line in handle if line.strip())
 
 
-def _default_workflow() -> Callable[[str, str, Any], Mapping[str, Any]]:
-    from src.graph import ThreadMemory, run_workflow
+# ``open_session(adapters)`` returns run(message, thread_id) and, when resuming is
+# possible, resume(decision, thread_id, action_id). Both share one runtime.
+Run = Callable[[str, str], Mapping[str, Any]]
+Resume = Callable[[str, str, str], Mapping[str, Any]]
+OpenSession = Callable[[Any], tuple[Run, Resume | None]]
 
-    memory = ThreadMemory()
 
-    def workflow(message: str, thread_id: str, adapters: Any) -> Mapping[str, Any]:
-        result: Mapping[str, Any] = run_workflow(
-            message, thread_id, adapters=adapters, memory=memory
-        )
-        return result
+class _LookupFault:
+    """TS-06: every claim lookup fails."""
 
-    return workflow
+    adapter = "lookup_claim"
+
+    def __init__(self, inner: Callable[..., Any]) -> None:
+        self.fired = 0
+
+    def __call__(self, claim_id: str) -> Any:
+        self.fired += 1
+        raise OSError("injected lookup failure")
+
+
+class _WrongDraftFault:
+    """TS-07: a fixed wrong draft replaces the first ``limit`` drafts (None: all)."""
+
+    adapter = "generate_answer"
+
+    def __init__(self, inner: Callable[..., Any], *, limit: int | None) -> None:
+        self.inner = inner
+        self.limit = limit
+        self.fired = 0
+
+    def __call__(self, request: str, documents: Any, facts: Any, feedback: str) -> Any:
+        if self.limit is not None and self.fired >= self.limit:
+            return self.inner(request, documents, facts, feedback)
+        self.fired += 1
+        return {
+            "answer": "The limit is CAD 400 per meal.",
+            "sources": ["POL-001"],
+            "supported": True,
+        }
+
+
+Fault = _LookupFault | _WrongDraftFault
+FAULTS: dict[str, Callable[[Callable[..., Any]], Fault]] = {
+    "lookup_claim raises OSError": _LookupFault,
+    "first draft incorrect; second corrected": partial(_WrongDraftFault, limit=1),
+    "both drafts incorrect": partial(_WrongDraftFault, limit=None),
+}
+
+
+def _inject_fault(case: Mapping[str, Any], adapters: Any) -> tuple[Any, Fault | None]:
+    """Wrap one adapter with the scenario's deliberate fault, if it has one."""
+    if "inject" not in case:
+        return adapters, None
+    build = FAULTS[case["inject"]]
+    fault = build(
+        adapters.lookup_claim if build is _LookupFault else adapters.generate_answer
+    )
+    return dataclasses.replace(adapters, **{fault.adapter: fault}), fault
 
 
 def _wrap_adapters(
-    adapters: Any, k: int, submissions_path: Path
+    adapters: Any, k: int, submissions_path: Path, audit_path: Path
 ) -> tuple[Any, _FixedK | None, _CountingSubmit | None]:
     # Checked outside the if: is_dataclass() would narrow adapters to a type with no
     # fields, and mypy would then reject the attribute access below.
@@ -627,10 +1023,11 @@ def _wrap_adapters(
         if adapters.submit_claim
         else None
     )
-    wrapped = dataclasses.replace(
-        adapters, retrieve_documents=retriever, submit_claim=submit
-    )
-    return wrapped, retriever, submit
+    changes: dict[str, Any] = {"retrieve_documents": retriever, "submit_claim": submit}
+    write_log = getattr(adapters, "write_log", None)
+    if write_log is not None:
+        changes["write_log"] = partial(write_log, log_path=audit_path)
+    return dataclasses.replace(adapters, **changes), retriever, submit
 
 
 def _check(expected: Any, actual: Any, passed: bool) -> dict[str, Any]:
@@ -671,9 +1068,13 @@ def _score_case(
         )
     if "expected_answer_contains" in case:
         needle = case["expected_answer_contains"]
-        checks["answer_contains"] = _check(
-            needle, answer, isinstance(answer, str) and needle in answer
+        # A number is a CAD limit (TS-01), so "40" must not match CAD 40.01 or 140.
+        ok = isinstance(answer, str) and (
+            _only_number(answer, "cad", Decimal(needle))
+            if re.fullmatch(_NUM, needle)
+            else needle in answer
         )
+        checks["answer_contains"] = _check(needle, answer, ok)
     if "expected_writes" in case:
         checks["writes"] = _check(
             case["expected_writes"], writes, writes == case["expected_writes"]
@@ -707,9 +1108,8 @@ def _score_case(
 def _run_case(
     case: Mapping[str, Any],
     k: int,
-    workflow: Callable[[str, str, Any], Mapping[str, Any]],
-    resume: Callable[..., Mapping[str, Any]] | None,
-    make_adapters: Callable[[Mapping[str, Any]], Any],
+    open_session: OpenSession,
+    make_adapters: Callable[[Mapping[str, Any]], tuple[Any, Fault | None]],
 ) -> dict[str, Any]:
     thread_id = f"eval-k{k}-{case['id']}"
     record: dict[str, Any] = {
@@ -718,29 +1118,33 @@ def _run_case(
         "passed": False,
         "reason": None,
         "failure": None,
+        "injected_fault": None,
         "k_calls": [],
         "checks": {},
         "unchecked": [],
     }
     retriever: _FixedK | None = None
     submit: _CountingSubmit | None = None
+    fault: Fault | None = None
     result: Mapping[str, Any] | None = None
     paused: Mapping[str, Any] | None = None
     writes_before: int | None = None
-    # A fresh submissions file per scenario run, so writes are real rows and no
-    # run (another scenario, or the other k) sees an earlier run's submissions.
+    # Fresh submissions and audit files per scenario run, so writes are real rows and
+    # no run (another scenario, or the other k) sees an earlier run's records.
     with tempfile.TemporaryDirectory(
         prefix="exp04-submissions-", ignore_cleanup_errors=True
     ) as tmp:
         submissions = Path(tmp) / "submissions.jsonl"
         rows_at_start = _count_rows(submissions)
         try:
+            adapters, fault = make_adapters(case)
             adapters, retriever, submit = _wrap_adapters(
-                make_adapters(case), k, submissions
+                adapters, k, submissions, Path(tmp) / "audit.jsonl"
             )
+            run, resume = open_session(adapters)
             if case.get("prior_message"):
-                workflow(case["prior_message"], thread_id, adapters)
-            result = workflow(case["message"], thread_id, adapters)
+                run(case["prior_message"], thread_id)
+            result = run(case["message"], thread_id)
             if case.get("human_decision"):
                 paused, result = result, None
                 writes_before = _count_rows(submissions) - rows_at_start
@@ -752,12 +1156,17 @@ def _run_case(
                 elif not action_id:
                     record["reason"] = "paused result has no action_id"
                 else:
-                    result = resume(
-                        case["human_decision"], thread_id, action_id, adapters
-                    )
+                    result = resume(case["human_decision"], thread_id, action_id)
         except Exception as exc:
             record["failure"] = _failure("workflow", exc)
         writes = _count_rows(submissions) - rows_at_start
+    if fault is not None:
+        record["injected_fault"] = {
+            "scenario": case["id"],
+            "fault": case["inject"],
+            "adapter": fault.adapter,
+            "fired": fault.fired,
+        }
     record["writes"] = writes
     record["submit_calls"] = submit.calls if submit else 0
     record["k_calls"] = retriever.calls if retriever else []
@@ -787,36 +1196,76 @@ def evaluate_scenarios(
     workflow: Callable[[str, str, Any], Mapping[str, Any]] | None = None,
     resume: Callable[..., Mapping[str, Any]] | None = None,
     make_adapters: Callable[[Mapping[str, Any]], Any] | None = None,
+    models: Mapping[str, Any] | None = None,
+    store: Path | None = None,
     scenarios_path: str | Path | None = None,
-    live_adapters: bool = False,
 ) -> dict[str, Any]:
     """Run TS-01..TS-10 with identical inputs and decisions; only k differs.
 
-    ``make_adapters(case)`` builds the per-scenario adapters, including
-    injected failures. The runner then swaps in a fixed-k retriever and a
-    submit wrapper that passes ``submissions_path=`` (a fresh temp file per
-    scenario run) to the inner ``submit_claim``, so Achint's graph code is
-    never modified. Writes are the rows that file gained.
-    ``resume(decision, thread_id, action_id, adapters)`` follows the shared
-    contract and receives the action_id from the paused result.
+    By default every scenario gets its own ``WorkflowRuntime`` over
+    ``src.runtime.build_adapters``. ``models`` replaces any of its four models with
+    a fake. The runner wraps the adapters with a fixed-k retriever, temporary
+    submissions and audit files, and the TS-06 or TS-07 fault, so the graph code is
+    never modified. Writes are the rows the submissions file gained.
+
+    ``workflow(message, thread_id, adapters)``, ``make_adapters(case)`` and
+    ``resume(decision, thread_id, action_id, adapters)`` replace the real graph.
     """
     if type(k) is not int or k < 1:
         raise ValueError(f"k must be a positive integer, got {k!r}")
-    if make_adapters is None:
-        raise NotWiredError(
-            "Scenario adapters are wired on integration day; pass make_adapters="
-        )
-    integrated = workflow is None and live_adapters
-    workflow = workflow or _default_workflow()
     path = Path(scenarios_path) if scenarios_path else DEFAULT_SCENARIOS_PATH
     scenarios = json.loads(path.read_text(encoding="utf-8"))
-    run = _run_block(path, len(scenarios))
+    pieces = tuple(MODEL_PIECES)
+    models = models or {}
+    build: Callable[[Mapping[str, Any]], tuple[Any, Fault | None]]
+    open_session: OpenSession
+    if workflow is None and make_adapters is None and resume is None:
+        runtime, approval = import_module("src.runtime"), import_module("src.approval")
+        injected = [
+            case["inject"]
+            for scenario in scenarios
+            for case in (scenario, scenario.get("repeat_failure_variant") or {})
+            if "inject" in case
+        ]
+        if unknown := sorted(set(injected) - set(FAULTS)):
+            raise ValueError(f"no fault is defined for {unknown}")
+        controls, config = _collect_controls(models, store, pieces)
+        options = {**models, "persist_dir": store}
+
+        def build(case: Mapping[str, Any]) -> tuple[Any, Fault | None]:
+            return _inject_fault(case, runtime.build_adapters(**options))
+
+        def open_session(adapters: Any) -> tuple[Run, Resume | None]:
+            session = approval.WorkflowRuntime(adapters)
+            return session.run, session.resume
+
+        resume_wired = True
+    elif workflow is not None and make_adapters is not None:
+        run_injected, adapters_for, resume_injected = workflow, make_adapters, resume
+        controls, config = _mock_controls(pieces)
+
+        def build(case: Mapping[str, Any]) -> tuple[Any, Fault | None]:
+            return adapters_for(case), None
+
+        def open_session(adapters: Any) -> tuple[Run, Resume | None]:
+            def run(message: str, thread_id: str) -> Mapping[str, Any]:
+                return run_injected(message, thread_id, adapters)
+
+            if resume_injected is None:
+                return run, None
+            return run, lambda *args: resume_injected(*args, adapters)
+
+        resume_wired = resume is not None
+    else:
+        raise ValueError("pass both workflow= and make_adapters=, or neither")
+    integrated = config["model_calls"]["overall"] == "real"
+    run_block = _run_block(path, len(scenarios))
 
     records: list[dict[str, Any]] = []
     timing: dict[str, float] = {}
     for scenario in scenarios:
         started = time.perf_counter()
-        record = _run_case(scenario, k, workflow, resume, make_adapters)
+        record = _run_case(scenario, k, open_session, build)
         variant = scenario.get("repeat_failure_variant")
         if variant:
             case = {
@@ -825,11 +1274,12 @@ def evaluate_scenarios(
                 "expected_route": scenario["expected_route"],
                 **variant,
             }
-            record["variant"] = _run_case(case, k, workflow, resume, make_adapters)
+            record["variant"] = _run_case(case, k, open_session, build)
             record["passed"] = record["passed"] and record["variant"]["passed"]
         timing[scenario["id"]] = round((time.perf_counter() - started) * 1000, 1)
         records.append(record)
 
+    runs = [r for record in records for r in (record, record.get("variant")) if r]
     check_names = sorted({name for r in records for name in r["checks"]})
     metrics = {
         "scenario_pass": _ratio(sum(r["passed"] for r in records), len(records)),
@@ -843,21 +1293,18 @@ def evaluate_scenarios(
             for name in check_names
         },
         "unchecked_assertions": sum(len(r["unchecked"]) for r in records),
-        "used_k": sorted(
-            {
-                call["used_k"]
-                for r in records
-                for call in r["k_calls"] + r.get("variant", {}).get("k_calls", [])
-            }
-        ),
+        "used_k": sorted({call["used_k"] for r in runs for call in r["k_calls"]}),
     }
     return {
         "kind": "scenarios",
         "schema_version": SCHEMA_VERSION,
-        "mode": "integrated" if integrated else "mock",
+        "mode": "integrated" if integrated else MOCK,
         "k": k,
-        "run": run,
-        "config": {"retrieval_k": k, "resume_wired": resume is not None},
+        "run": run_block,
+        "controls": controls,
+        "config": config | {"retrieval_k": k, "resume_wired": resume_wired},
+        # Part of the test on purpose. They do not affect "mode".
+        "injected_faults": [r["injected_fault"] for r in runs if r["injected_fault"]],
         "metrics": metrics,
         "timing": {"per_scenario_ms": timing},
         "scenarios": records,
@@ -875,6 +1322,18 @@ def _cell(value: Any) -> str:
     return str(value)
 
 
+def _recorded(result: Mapping[str, Any], *keys: str) -> str:
+    """A value for the footer. A missing one must not hide the banner."""
+    value: Any = result
+    for key in keys:
+        value = value.get(key) if isinstance(value, Mapping) else None
+    return NOT_RECORDED if value is None else str(value)
+
+
+def _overall_calls(result: Mapping[str, Any]) -> str:
+    return _recorded(result, "config", "model_calls", "overall")
+
+
 def _component_rows(result: Mapping[str, Any]) -> list[tuple[str, str]]:
     m, usage, cost, timing = (
         result["metrics"],
@@ -882,6 +1341,8 @@ def _component_rows(result: Mapping[str, Any]) -> list[tuple[str, str]]:
         result["cost"],
         result["timing"],
     )
+    subtotal = usage["chat"]["observed_subtotal"]
+    partial_note = "" if usage["chat"]["complete"] else " (partial)"
     return [
         ("Evidence recall (supported)", _cell(m["evidence_recall"])),
         ("Hit rate (supported)", _cell(m["hit_rate"])),
@@ -895,10 +1356,15 @@ def _component_rows(result: Mapping[str, Any]) -> list[tuple[str, str]]:
          f"{_cell(timing['retrieve']['median_ms'])} / {_cell(timing['retrieve']['max_ms'])}"),
         ("Generation latency median / max (ms)",
          f"{_cell(timing['generate']['median_ms'])} / {_cell(timing['generate']['max_ms'])}"),
-        ("Chat input / output tokens (observed)",
+        ("Chat input / output tokens (whole run)",
          f"{_cell(usage['chat']['input_tokens'])} / {_cell(usage['chat']['output_tokens'])}"),
+        ("Chat input / output tokens (observed subtotal)",
+         f"{_cell(subtotal['input_tokens'])} / {_cell(subtotal['output_tokens'])}{partial_note}"),
+        ("Questions with unknown usage", _cell(usage["chat"]["questions"]["unknown"])),
         ("Embedding tokens (estimate, chars/4)", _cell(usage["embedding"]["tokens_estimate"])),
-        ("Chat cost USD (observed tokens)", _cell(cost["chat_usd"])),
+        ("Chat cost USD (whole run)", _cell(cost["chat_usd"])),
+        ("Chat cost USD (observed subtotal)",
+         f"{_cell(cost['chat_usd_observed_subtotal'])}{partial_note}"),
         ("Embedding cost USD (estimate)", _cell(cost["embedding_usd_estimate"])),
         ("Total cost USD (includes estimate)", _cell(cost["total_usd_including_estimate"])),
     ]  # fmt: skip
@@ -921,39 +1387,85 @@ def _scenario_rows(result: Mapping[str, Any]) -> list[tuple[str, str]]:
     return rows
 
 
+def _short(value: Any) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+    return f"{text[:12]}..." if re.fullmatch(r"[0-9a-f]{64}", text) else text
+
+
+def control_differences(a: Mapping[str, Any], b: Mapping[str, Any]) -> list[str]:
+    """Everything except k that must match. A control that is missing cannot match."""
+    values = [
+        ("labelled fixture", *(r.get("run", {}).get("fixture", {}).get("sha256") for r in (a, b))),
+        ("mode", a.get("mode"), b.get("mode")),
+    ]  # fmt: skip
+    for block, labels in (("controls", CONTROL_LABELS), ("config", CONFIG_LABELS)):
+        for key, label in labels.items():
+            values.append((label, *(r.get(block, {}).get(key) for r in (a, b))))
+    return [
+        f"{label}: {_short(left or NOT_RECORDED)} vs {_short(right or NOT_RECORDED)}"
+        for label, left, right in values
+        if left != right or not left
+    ]
+
+
 def compare_table(a: Mapping[str, Any], b: Mapping[str, Any]) -> tuple[str, list[str]]:
-    """Markdown before/after table plus warnings about non-controlled differences."""
+    """Markdown before/after table, with a banner if anything but k differs.
+
+    Also returns warnings about differences that do not break the comparison.
+    """
     if a.get("kind") != b.get("kind"):
         raise ValueError(f"cannot compare {a.get('kind')!r} with {b.get('kind')!r}")
+    if {a.get("schema_version"), b.get("schema_version")} != {SCHEMA_VERSION}:
+        raise ValueError(f"both results must use schema version {SCHEMA_VERSION}")
     warnings = []
     if a["k"] == b["k"]:
         warnings.append(f"both results use k={a['k']}")
-    if a["run"]["fixture"]["sha256"] != b["run"]["fixture"]["sha256"]:
-        warnings.append("labelled fixtures differ between runs")
-    for key in ("chat_model_id", "embedding_model_id", "region"):
-        if a["config"].get(key) != b["config"].get(key):
-            warnings.append(f"{key} differs between runs")
+    if a["run"]["git_commit"] != b["run"]["git_commit"]:
+        warnings.append("the git commit differs between runs")
+    if a["run"].get("packages") != b["run"].get("packages"):
+        warnings.append("package versions differ between runs")
+    if any(
+        a.get("cost", {}).get(key) != b.get("cost", {}).get(key)
+        for key in ("rate_date", "rates_usd_per_1k")
+    ):
+        warnings.append("rates differ between runs, so the cost rows do not compare")
     rows_for = _component_rows if a["kind"] == "components" else _scenario_rows
     lines = []
-    if "mock" in (a["mode"], b["mode"]):
+    if differences := control_differences(a, b):
+        lines.append(f"> **{NOT_CONTROLLED}.** More than k differs between these runs:")
+        lines += [f"> - {difference}" for difference in differences]
+        lines.append("")
+    if MOCK in (a.get("mode"), b.get("mode")):
         lines += [
-            "> **MOCK: not a measured result.** Produced with injected fakes.",
+            "> **MOCK: not a measured result.** Model calls were faked.",
             "",
         ]
     lines += [f"| Metric | k={a['k']} | k={b['k']} |", "|---|---|---|"]
-    for (name, left), (_, right) in zip(rows_for(a), rows_for(b), strict=True):
-        lines.append(f"| {name} | {left} | {right} |")
+    left, right = dict(rows_for(a)), dict(rows_for(b))
+    for name in dict.fromkeys([*left, *right]):  # different fixtures: different rows
+        cells = (side.get(name, "not in this report") for side in (left, right))
+        lines.append(f"| {name} | {' | '.join(cells)} |")
     lines.append("")
     lines.append(
-        f"Mode: {a['mode']} / {b['mode']}. Fixture sha256: "
-        f"{a['run']['fixture']['sha256'][:12]} / {b['run']['fixture']['sha256'][:12]}. "
+        f"Mode: {_recorded(a, 'mode')} / {_recorded(b, 'mode')}. Model calls: "
+        f"{_overall_calls(a)} / {_overall_calls(b)}. Fixture sha256: "
+        f"{_recorded(a, 'run', 'fixture', 'sha256')[:12]} / "
+        f"{_recorded(b, 'run', 'fixture', 'sha256')[:12]}. "
         f"Commit: {a['run']['git_commit'][:12]} / {b['run']['git_commit'][:12]}."
     )
+    faults = {
+        f"{fault['scenario']} ({fault['fault']})"
+        for result in (a, b)
+        for fault in result.get("injected_faults", [])
+    }
+    if faults:
+        lines.append(f"Deliberate faults in the test: {'; '.join(sorted(faults))}.")
     if a["kind"] == "components":
         lines.append(
-            f"Models: {a['config']['chat_model_id']}, {a['config']['embedding_model_id']}; "
-            f"region {a['config']['region']}; rate date {a['cost']['rate_date']} / "
-            f"{b['cost']['rate_date']}."
+            f"Models: {_recorded(a, 'config', 'chat_model_id')}, "
+            f"{_recorded(a, 'config', 'embedding_model_id')}; "
+            f"region {_recorded(a, 'config', 'region')}; rate date "
+            f"{a['cost']['rate_date']} / {b['cost']['rate_date']}."
         )
     return "\n".join(lines), warnings
 
@@ -984,6 +1496,12 @@ def _parser() -> argparse.ArgumentParser:
         run.add_argument("--k", type=int, required=True)
         run.add_argument("--out", type=Path, required=True)
         run.add_argument("--force", action="store_true", help="Overwrite --out.")
+        run.add_argument(
+            "--store",
+            type=Path,
+            default=None,
+            help="Ingested Chroma directory (default: runtime/chroma).",
+        )
     components = sub.choices["components"]
     components.add_argument("--questions", type=Path, default=None)
     components.add_argument(
@@ -1018,19 +1536,36 @@ def _rates_from_args(
         parser.error(f"invalid rates: {exc}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *, models: Mapping[str, Any] | None = None
+) -> int:
+    """Exit 0 on success, 1 if a run cannot start or the comparison is not
+    controlled, and 2 for bad arguments or files.
+
+    ``models`` replaces real models with fakes. It is for tests, so the command line
+    has no option for it.
+    """
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "compare":
         try:
             a, b = (json.loads(p.read_text(encoding="utf-8")) for p in (args.a, args.b))
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                raise ValueError("each result file must hold one JSON object")
             table, warnings = compare_table(a, b)
-        except (OSError, ValueError, KeyError) as exc:
+            differences = control_differences(a, b)
+        except KeyError as exc:
+            print(f"error: a result file has no {exc} field", file=sys.stderr)
+            return 2
+        except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
         print(table)
+        if differences:
+            print(f"error: {NOT_CONTROLLED}", file=sys.stderr)
+            return 1
         return 0
 
     if args.k < 1:
@@ -1043,11 +1578,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "components":
             result = evaluate_components(
-                args.k, questions_path=args.questions, rates=rates
+                args.k,
+                questions_path=args.questions,
+                rates=rates,
+                models=models,
+                store=args.store,
             )
         else:
-            result = evaluate_scenarios(args.k)
-    except NotWiredError as exc:
+            result = evaluate_scenarios(args.k, models=models, store=args.store)
+    except SetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except ImportError as exc:
@@ -1057,7 +1596,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     _write_result(args.out, result, args.force)
-    print(f"wrote {args.out} (mode={result['mode']}, k={result['k']})")
+    print(
+        f"wrote {args.out} (mode={result['mode']}, k={result['k']}, "
+        f"model calls: {_overall_calls(result)})"
+    )
     return 0
 
 
