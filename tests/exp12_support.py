@@ -1,11 +1,10 @@
 import copy
-import importlib
 import json
 import re
-from contextlib import ExitStack
+from dataclasses import replace
+from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,45 +103,145 @@ class MockBackend:
         return self.record(result, message)
 
 
+class OfflineProviders:
+    """Deterministic substitutes for model calls and vector search only."""
+
+    def __init__(self):
+        policies = json.loads((ROOT / 'data/policies.json').read_text(encoding='utf-8'))
+        self.documents = {p['id']: dict(p, chunk_id=p['id'] + '-offline') for p in policies}
+
+    def classify(self, messages):
+        text = messages[-1]['content'].lower()
+        if text.startswith('submit'):
+            route = 'reimbursement_request'
+        elif text.startswith('show') or 'its receipt' in text:
+            route = 'claim_lookup'
+        elif 'stock price' in text:
+            route = 'out_of_scope'
+        else:
+            route = 'policy_question'
+        # EXP-05 resolves explicit IDs and follow-ups from real thread memory.
+        return {'route': route, 'claim_id': None}
+
+    def retrieve(self, query, k=3, category=None):
+        text = query.lower()
+        return [doc for doc in self.documents.values()
+                if doc['category'] == category or doc['category'] in text][:k]
+
+    def exact(self, ids):
+        return [self.documents[key] for key in ids]
+
+    def generate(self, request, documents, facts, feedback):
+        if facts:
+            answer = f"{facts['claim_id']}: CAD {facts['amount']}. Human approval required."
+        else:
+            answer = documents[0]['content']
+        return {'answer': answer, 'sources': [doc['id'] for doc in documents], 'supported': True}
+
+    def review(self, payload):
+        # Offline semantic provider for EXP-07. Compare amounts to cited evidence,
+        # without seeing the scenario, attempt number or expected decision.
+        evidence = ' '.join(doc['content'] for doc in payload['documents']
+                            if doc['id'] in payload['sources'])
+        amounts = set(re.findall(r'CAD \d+(?:\.\d+)?', evidence))
+        if payload['facts']:
+            amounts.add(f"CAD {payload['facts']['amount']}")
+        if set(re.findall(r'CAD \d+(?:\.\d+)?', payload['draft'])) - amounts:
+            return {'decision': 'retry', 'feedback': 'Use the amount in the cited policy.'}
+        return {'decision': 'pass', 'feedback': ''}
+
+
+def offline_adapters(graph):
+    from src.reviewer import review_draft
+
+    providers = OfflineProviders()
+    return graph.WorkflowAdapters(
+        classifier=providers, retrieve_documents=providers.retrieve,
+        get_policy_documents=providers.exact, generate_answer=providers.generate,
+        reviewer=partial(review_draft, reviewer=providers),
+    )
+
+
 class RealBackend:
-    """Uses real graph functions; no mock fallback. Only run in a test checkout."""
-    def __init__(self, directory, fault=None):
+    """One checkpointed LangGraph runtime and private storage per scenario."""
+
+    def __init__(self, directory, fault=None, *, offline=False):
+        self.claims = directory / 'claims.csv'
         self.submissions = directory / 'submissions.jsonl'
         self.audit = directory / 'audit.jsonl'
         self.fault = fault
-        self.stack = ExitStack()
-        self.directory = directory
+        self.offline = offline
+        self.snapshots = {}
+        self.writer_calls = []
+        self.drafts = 0
 
     def __enter__(self):
         try:
-            tools = importlib.import_module('src.tools')
-            audit = importlib.import_module('src.audit')
-            self.stack.enter_context(patch.object(tools, 'SUBMISSIONS_PATH', self.submissions))
-            self.stack.enter_context(patch.object(audit, 'AUDIT_PATH', self.audit))
-            if self.fault == 'lookup':
-                self.stack.enter_context(patch.object(tools, 'CLAIMS_PATH', self.directory / 'missing.csv'))
-            self.graph = importlib.import_module('src.graph')
-            if self.fault in {'retry_once','retry_twice'}:
-                hook = getattr(self.graph, 'exp12_fault_context', None)
-                if hook is None:
-                    raise Blocked('Person 2 must supply retry fault injection context; see docs/exp12.md')
-                self.stack.enter_context(hook(self.fault))
-            return self
-        except (ImportError, AttributeError) as exc:
-            self.stack.close()
-            raise Blocked('Integrated graph/tools/audit unavailable or incompatible') from exc
-        except BaseException:
-            self.stack.close()
-            raise
+            from src import graph
+            from src.audit import write_log
+            from src.tools import lookup_claim, submit_claim
+
+            if not callable(getattr(graph, 'WorkflowRuntime', None)) or not hasattr(graph, 'WorkflowAdapters'):
+                raise Blocked('Missing WorkflowRuntime or WorkflowAdapters')
+            if not (ROOT / 'data/claims.csv').is_file():
+                raise Blocked('Missing data/claims.csv')
+            if self.offline:
+                if not (ROOT / 'data/policies.json').is_file():
+                    raise Blocked('Missing data/policies.json')
+                adapters = offline_adapters(graph)
+            else:
+                factory = getattr(graph, 'build_adapters', None)
+                if not callable(factory):
+                    raise Blocked('Missing src.graph.build_adapters() for live providers')
+                adapters = factory()
+        except ImportError as exc:
+            raise Blocked('Missing graph, tools, audit or provider dependency') from exc
+        if not callable(getattr(adapters, 'generate_answer', None)):
+            raise Blocked('Missing WorkflowAdapters.generate_answer')
+        if (not callable(getattr(getattr(adapters, 'classifier', None), 'classify', None))
+                or not all(callable(getattr(adapters, name, None)) for name in
+                           ('retrieve_documents', 'get_policy_documents', 'reviewer'))):
+            raise Blocked('Missing classifier, retrieval or reviewer configuration')
+        if self.fault != 'lookup':
+            self.claims.write_bytes((ROOT / 'data/claims.csv').read_bytes())
+
+        def audit(state):
+            write_log(state, log_path=self.audit)
+            # Test-only bridge for EXP-08. Capture the trusted pending checkpoint
+            # facts before interrupt, never the UI proposal or a later lookup.
+            if state['outcome'] == 'awaiting_approval':
+                self.snapshots[state['action_id']] = state['facts'].copy()
+
+        def submit(claim_id, action_id, approved=False, *, approved_claim=None):
+            snapshot = self.snapshots.pop(action_id, None)
+            if approved_claim is not None:
+                snapshot = approved_claim
+            self.writer_calls.append((claim_id, action_id, approved, snapshot))
+            return submit_claim(claim_id, action_id, approved, approved_claim=snapshot,
+                                claims_path=self.claims, submissions_path=self.submissions)
+
+        def generate(request, documents, facts, feedback):
+            self.drafts += 1
+            if self.fault == 'retry_twice' or (self.fault == 'retry_once' and self.drafts == 1):
+                # Valid structure and citation, deliberately unsupported amount.
+                return {'answer': 'Meal limit is CAD 60.', 'sources': ['POL-001'], 'supported': True}
+            return adapters.generate_answer(request, documents, facts, feedback)
+
+        configured = replace(
+            adapters, lookup_claim=partial(lookup_claim, claims_path=self.claims),
+            submit_claim=submit, write_log=audit, generate_answer=generate,
+        )
+        self.runtime = graph.WorkflowRuntime(configured)
+        return self
 
     def __exit__(self, *args):
-        return self.stack.__exit__(*args)
+        self.snapshots.clear()
 
     def run_workflow(self, message, thread_id):
-        return self.graph.run_workflow(message, thread_id)
+        return self.runtime.run(message, thread_id)
 
     def resume_workflow(self, decision, thread_id, action_id):
-        return self.graph.resume_workflow(decision, thread_id, action_id)
+        return self.runtime.resume(decision, thread_id, action_id)
 
 
 def cases():
@@ -159,9 +258,13 @@ def cases():
     return expanded
 
 
+class ScenarioFailure(AssertionError):
+    """A fixed assertion message safe to include in the report."""
+
+
 def require(condition, message):
     if not condition:
-        raise AssertionError(message)
+        raise ScenarioFailure(message)
 
 
 def check_result(result, case, backend, evidence, outcome):
@@ -173,11 +276,17 @@ def check_result(result, case, backend, evidence, outcome):
     for field in ('sources','trace'):
         require(isinstance(result[field], list) and all(isinstance(x,str) for x in result[field]), 'Invalid sources or trace')
     # Only structured non-private fields are retained for reports, never raw messages/answers.
-    evidence.append({'route':result['route'], 'outcome':result['outcome'], 'sources':result['sources'], 'trace':result['trace'], 'writes':len(read_rows(backend.submissions))})
+    audit_rows = read_rows(backend.audit)
+    evidence.append({
+        'route': result['route'], 'outcome': result['outcome'],
+        'sources': result['sources'], 'trace': result['trace'],
+        'writes': len(read_rows(backend.submissions)), 'audit_rows': len(audit_rows),
+        'retries': max(0, result['trace'].count('draft') - 1),
+    })
     require(result['route'] == case['expected_route'], 'Wrong route')
     require(result['outcome'] == outcome, 'Wrong outcome')
     require(bool(result['trace']), 'Missing execution trace')
-    rows = [row for row in read_rows(backend.audit) if row['request_id'] == result['request_id']]
+    rows = [row for row in audit_rows if row['request_id'] == result['request_id']]
     require(len(rows) == 1, 'Expected exactly one audit row for request')
     row = rows[0]
     require(row['route'] == result['route'] and row['outcome'] == outcome, 'Audit route/outcome mismatch')
@@ -196,6 +305,9 @@ def execute_case(case, backend, evidence):
         check_result(first, case, backend, evidence, 'completed')
         require('EXP001' in first['answer'], 'Prior claim not found')
     result = backend.run_workflow(case['message'], thread)
+    if case.get('prior_message'):
+        require(result['request_id'] != first['request_id'], 'Follow-up reused the prior request ID')
+        require(len(read_rows(backend.audit)) == 2, 'Expected two separate audited turns')
     if case.get('human_decision'):
         before = check_result(result, case, backend, evidence, 'awaiting_approval')
         require(len(read_rows(backend.submissions)) == 0, 'Write before approval')
@@ -223,8 +335,8 @@ def execute_case(case, backend, evidence):
             require(not result['sources'], 'Expected no citations')
     if case.get('expected_answer_contains'):
         require(case['expected_answer_contains'].lower() in answer, 'Expected answer value missing')
-    if case.get('expected_answer'):
-        require(case['expected_answer'].lower() in answer, 'Missing unsupported answer')
+    if 'expected_answer' in case:
+        require(result['answer'] == case['expected_answer'], 'Expected exact answer')
     if case.get('expected_claim_id'):
         require(case['expected_claim_id'].lower() in answer, 'Wrong claim in answer')
     if 'expected_amount' in case:
@@ -238,6 +350,8 @@ def execute_case(case, backend, evidence):
     if case['id'] in {'TS-07','TS-07B'}:
         trace = [node.lower() for node in result['trace']]
         require(trace.count('draft') == 2, 'Expected exactly two draft attempts (trace node name draft)')
+        if isinstance(backend, RealBackend):
+            require(backend.drafts == 2 and trace.count('review') == 2, 'Expected two reviewed drafts')
         require('retry' in trace or trace.count('review') >= 2, 'No reviewer retry evidence')
     if case.get('privacy'):
         rows = read_rows(backend.audit)
