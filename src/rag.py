@@ -16,6 +16,7 @@ from typing import Annotated, Any
 from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
 from langchain_core.exceptions import OutputParserException
+from langchain_core.language_models import LanguageModelInput
 from langchain_core.runnables import Runnable
 from langchain_core.utils.function_calling import convert_to_openai_function
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -93,7 +94,7 @@ def _worker_tool() -> dict[str, Any]:
     return {**tool, "parameters": {key: schema[key] for key in NOVA_SCHEMA_KEYS}}
 
 
-def _default_model() -> Runnable:
+def _default_model() -> Runnable[LanguageModelInput, Any]:
     """Nova Lite with structured output; building it performs no network call."""
     llm = ChatBedrockConverse(
         model=MODEL_ID,
@@ -113,7 +114,8 @@ def _default_mask() -> Callable[[str], str]:
             "PII masking is unavailable: src.privacy.mask_pii (EXP-05) could not be "
             "imported. Pass mask= explicitly; unmasked text is never sent."
         ) from exc
-    return mask_pii
+    mask: Callable[[str], str] = mask_pii
+    return mask
 
 
 def _check_inputs(
@@ -193,7 +195,7 @@ def generate_answer(
     facts: dict[str, Any],
     feedback: str,
     *,
-    model: Runnable | None = None,
+    model: Runnable[LanguageModelInput, Any] | None = None,
     mask: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Return exactly {"answer": str, "sources": list[str], "supported": bool}.
