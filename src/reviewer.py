@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.privacy import mask_pii
 from src.state import CaseState, masked_history, valid_claim_id
+from src.validation import POLICY_CATEGORIES, valid_claim_number
 
 Decision = Literal["pass", "retry", "escalate", "reject"]
 
@@ -128,12 +129,14 @@ def _claim_error(facts: object, expected_id: object) -> str | None:
     if facts["category"] not in ("meal", "hotel", "transport", "alcohol"):
         return "The claim category is invalid."
     amount, days = facts["amount"], facts["days_since_expense"]
-    if type(amount) not in (int, float) or amount < 0:
+    if not valid_claim_number(amount):
         return "The claim amount is invalid."
     if isinstance(amount, float) and not math.isfinite(amount):
         return "The claim amount is invalid."
     if type(days) is not int or days < 0 or type(facts["receipt_present"]) is not bool:
         return "The claim age or receipt flag is invalid."
+    if not valid_claim_number(days):
+        return "The claim age cannot be checkpointed safely."
     try:
         str(amount), str(days)
     except ValueError:
@@ -167,6 +170,9 @@ def _evidence_ids(documents: object) -> set[str] | None:
             "approval",
             "prohibited",
         ):
+            return None
+        expected_category = POLICY_CATEGORIES.get(doc["id"])
+        if expected_category is not None and doc["category"] != expected_category:
             return None
         if doc["chunk_id"] in chunks and chunks[doc["chunk_id"]] != doc:
             return None
@@ -325,7 +331,7 @@ def review_draft(
         history = masked_history(state.get("messages"))
     except ValueError:
         return _result("escalate", "Conversation history is invalid.")
-    payload = {
+    payload: dict[str, object] = {
         "request": state["masked_message"],
         "documents": state["documents"],
         "facts": facts,

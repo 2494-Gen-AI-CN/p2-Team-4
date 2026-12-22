@@ -17,6 +17,7 @@ from src.classifier import ClassifierProtocol, classify_request
 from src.privacy import mask_pii
 from src.state import CaseState, ClaimFacts, PolicyDocument, valid_claim_id
 from src.approval import ApprovalSession
+from src.validation import POLICY_CATEGORIES, valid_claim_number
 
 OUT_OF_SCOPE = "I can only help with expense policies, claim lookups, and simulated reimbursements."
 UNSUPPORTED = "I do not know"
@@ -100,14 +101,8 @@ class _Claim(_StrictModel):
     @field_validator("amount", "days_since_expense", mode="before")
     @classmethod
     def representable_number(cls, value: object) -> object:
-        if type(value) not in (int, float):
-            raise ValueError("Claim numeric fields must be int or float")
-        # Respect Python's numeric serialization limit without rounding an
-        # oversized integer through float or disabling the interpreter guard.
-        try:
-            str(value)
-        except ValueError:
-            raise ValueError("Claim number cannot be represented safely") from None
+        if not valid_claim_number(value):
+            raise ValueError("Claim number is invalid or cannot be checkpointed")
         return value
 
 
@@ -181,6 +176,9 @@ def _documents(raw: object) -> list[PolicyDocument]:
         doc = _validated(_Document, item, "Policy retrieval returned invalid evidence.")
         if not doc.content.strip() or not doc.chunk_id.strip():
             raise BoundaryError("Policy retrieval returned blank evidence.")
+        expected_category = POLICY_CATEGORIES.get(doc.id)
+        if expected_category is not None and doc.category != expected_category:
+            raise BoundaryError("Policy retrieval returned invalid policy metadata.")
         document = PolicyDocument(
             id=doc.id,
             chunk_id=mask_pii(doc.chunk_id),
@@ -542,6 +540,23 @@ class WorkflowNodes:
                 "A matching one-use human authorization is required; no submission was requested.",
             )
         try:
+            # Only the authoritative lookup adapter may refresh these facts.
+            # This narrows the stale-approval window; the legacy writer cannot
+            # atomically compare the snapshot, so a subsequent race remains.
+            raw_claim = _call(
+                self.adapters.lookup_claim,
+                "The approved claim could not be revalidated; no submission was requested.",
+                state["facts"]["claim_id"],
+            )
+            current_claim = _validated(
+                _Claim,
+                raw_claim,
+                "The approved claim is missing or invalid; no submission was requested.",
+            )
+            if current_claim.model_dump() != state["facts"]:
+                raise BoundaryError(
+                    "The claim changed after review; start a new request and approval. No submission was requested."
+                )
             raw = _call(
                 self.adapters.submit_claim,
                 "The simulated writer failed; manual reconciliation is required.",

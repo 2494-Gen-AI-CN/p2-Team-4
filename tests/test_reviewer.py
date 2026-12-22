@@ -294,3 +294,30 @@ def test_untrusted_draft_number_forms_cannot_bypass_fact_check(amount):
 @pytest.mark.parametrize("bad", [{}, None])
 def test_incomplete_state_fails_safely(bad):
     assert review_draft(bad, reviewer=Fake())["decision"] == "escalate"
+
+
+@pytest.mark.parametrize("field", ["amount", "days_since_expense"])
+def test_reviewer_rejects_checkpoint_unsafe_integer_before_model(field):
+    s = state()
+    s["facts"][field] = 10**30
+    fake = Fake()
+    assert review_draft(s, reviewer=fake)["decision"] == "escalate"
+    assert not fake.calls
+
+
+@pytest.mark.parametrize(
+    "index,wrong_category", [(0, "hotel"), (1, "meal"), (2, "approval"), (4, "general")]
+)
+def test_known_policy_category_cannot_be_mislabeled(index, wrong_category):
+    s = state()
+    s["documents"][index]["category"] = wrong_category
+    fake = Fake()
+    assert review_draft(s, reviewer=fake)["decision"] == "escalate"
+    assert not fake.calls
+
+
+def test_frozen_category_mapping_matches_shared_corpus():
+    from src.validation import POLICY_CATEGORIES
+
+    canonical = json.loads((ROOT / "data/policies.json").read_text())
+    assert dict(POLICY_CATEGORIES) == {doc["id"]: doc["category"] for doc in canonical}

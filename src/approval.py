@@ -13,7 +13,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, interrupt
 
-from src.state import CaseState, new_request_state
+from src.state import CaseState, ClaimFacts, new_request_state
 
 if TYPE_CHECKING:
     from src.graph import WorkflowResult
@@ -24,7 +24,7 @@ class ApprovalSession:
     """Private runtime capability gate, not part of user/model-controlled state."""
 
     def __init__(self) -> None:
-        self._grants: dict[str, tuple[str, str, str, float]] = {}
+        self._grants: dict[str, tuple[str, str, ClaimFacts]] = {}
         self._grant_lock = RLock()
 
     @staticmethod
@@ -45,8 +45,7 @@ class ApprovalSession:
             self._grants[state["thread_id"]] = (
                 state["request_id"],
                 str(state["action_id"]),
-                state["facts"]["claim_id"],
-                state["facts"]["amount"],
+                deepcopy(state["facts"]),
             )
 
     def revoke(self, thread_id: str) -> None:
@@ -68,8 +67,7 @@ class ApprovalSession:
         expected = (
             state["request_id"],
             str(state["action_id"]),
-            state["facts"]["claim_id"],
-            state["facts"]["amount"],
+            state["facts"],
         )
         with self._grant_lock:
             if self._grants.get(state["thread_id"]) != expected:
@@ -120,7 +118,7 @@ class WorkflowRuntime:
     """
 
     def __init__(self, adapters: "WorkflowAdapters") -> None:
-        from src.graph import ThreadMemory, build_workflow
+        from src.graph import build_workflow
 
         self._adapters = adapters
         self._session = ApprovalSession()
@@ -128,13 +126,36 @@ class WorkflowRuntime:
         self._graph = build_workflow(
             adapters, approval_session=self._session, checkpointer=self._checkpointer
         )
-        self._memory = ThreadMemory()
         self._locks: dict[str, RLock] = {}
         self._registry_lock = RLock()
+        # Fallback audit identity only; these snapshots never authorize resume.
+        self._pending_cache: dict[str, CaseState] = {}
+        self._blocked: set[str] = set()
 
     def _lock(self, thread_id: str) -> RLock:
         with self._registry_lock:
             return self._locks.setdefault(thread_id, RLock())
+
+    def _is_blocked(self, thread_id: str) -> bool:
+        with self._registry_lock:
+            return thread_id in self._blocked
+
+    def _block(self, thread_id: str) -> None:
+        with self._registry_lock:
+            self._blocked.add(thread_id)
+
+    def _get_pending_cache(self, thread_id: str) -> CaseState | None:
+        with self._registry_lock:
+            cached = self._pending_cache.get(thread_id)
+            return deepcopy(cached) if cached is not None else None
+
+    def _set_pending_cache(self, thread_id: str, state: CaseState) -> None:
+        with self._registry_lock:
+            self._pending_cache[thread_id] = deepcopy(state)
+
+    def _pop_pending_cache(self, thread_id: str) -> None:
+        with self._registry_lock:
+            self._pending_cache.pop(thread_id, None)
 
     @staticmethod
     def _config(thread_id: str) -> RunnableConfig:
@@ -167,11 +188,60 @@ class WorkflowRuntime:
         from src.graph import _public_result
 
         public = _public_result(state)
-        self._memory.remember(state)
-        # Across completed requests retain masked conversation/claim context,
-        # not complete records, proposals, tokens, or historical checkpoints.
-        self._checkpointer.delete_thread(state["thread_id"])
+        self._retain_context(state)
+        self._pop_pending_cache(state["thread_id"])
         return public
+
+    def _retain_context(self, state: CaseState) -> None:
+        """Replace execution history with one idle, non-authorizing checkpoint.
+
+        update_state persists context without executing a node. Marking the update
+        as the terminal audit node schedules END, not a new action or audit call.
+        Every real request still enters through new_request_state and intake.
+        """
+        context = new_request_state(state["thread_id"], "", state)
+        context["messages"] = context["messages"][:-1]
+        context["request_id"] = ""  # idle context is not an audited request
+        self._checkpointer.delete_thread(state["thread_id"])
+        self._graph.update_state(
+            self._config(state["thread_id"]), context, as_node="audit"
+        )
+
+    def _checkpoint_failure(
+        self, state: CaseState, *, uncertain_submission: bool = False
+    ) -> "WorkflowResult":
+        """Revoke authorization and audit a fixed error outside failed persistence.
+
+        Failed cleanup or an uncertain approved write quarantines this thread for
+        application reconciliation. No automatic resume/retry is attempted.
+        """
+        from src.graph import _public_result
+        from src.nodes import WorkflowNodes, escalate
+
+        thread_id = state["thread_id"]
+        self._session.revoke(thread_id)
+        warning = (
+            " A simulated submission may already exist; manual reconciliation is required. Do not retry automatically."
+            if uncertain_submission
+            else ""
+        )
+        failed = escalate(
+            deepcopy(state),
+            "Workflow checkpoint processing failed; manual review is required."
+            + warning,
+        )
+        failed = WorkflowNodes(self._adapters).audit(failed)
+        if uncertain_submission:
+            self._block(thread_id)
+            if warning.strip() not in failed["draft"]:
+                failed["draft"] += warning
+                failed["messages"][-1]["content"] = failed["draft"]
+        try:
+            self._retain_context(failed)
+        except Exception:
+            self._block(thread_id)
+        self._pop_pending_cache(thread_id)
+        return _public_result(failed)
 
     def run(self, message: str, thread_id: str) -> "WorkflowResult":
         from src.graph import _public_result, run_workflow
@@ -179,25 +249,40 @@ class WorkflowRuntime:
         if not isinstance(thread_id, str) or not thread_id.strip():
             return run_workflow(message, thread_id, adapters=self._adapters)
         with self._lock(thread_id):
-            if self._graph.get_state(self._config(thread_id)).next:
+            if self._is_blocked(thread_id):
                 return self._failure(
-                    "This thread has an unresolved request; resolve its pending approval first."
+                    "This thread requires application reconciliation before further requests."
                 )
-            if not isinstance(message, str) or not message.strip():
-                return run_workflow(message, thread_id, adapters=self._adapters)
-            initial = new_request_state(thread_id, message, self._memory.get(thread_id))
-            self._graph.invoke(initial, self._config(thread_id))
-            pending = self._pending(thread_id)
-            if pending is not None:
-                public = _public_result(pending)
-                # The returned interrupt proves this node actually ran. Its
-                # normal update commits only after resume, so project it here.
-                public["trace"].append("await_approval")
-                return public
-            final = cast(
-                CaseState, self._graph.get_state(self._config(thread_id)).values
-            )
-            return self._finish(final)
+            safe_message = message if isinstance(message, str) else ""
+            state = new_request_state(thread_id, safe_message)
+            try:
+                snapshot = self._graph.get_state(self._config(thread_id))
+                if snapshot.next:
+                    return self._failure(
+                        "This thread has an unresolved request; resolve its pending approval first."
+                    )
+                if not isinstance(message, str) or not message.strip():
+                    return run_workflow(message, thread_id, adapters=self._adapters)
+                state = new_request_state(
+                    thread_id,
+                    message,
+                    cast(CaseState, snapshot.values) if snapshot.values else None,
+                )
+                self._graph.invoke(state, self._config(thread_id))
+                pending = self._pending(thread_id)
+                if pending is not None:
+                    self._set_pending_cache(thread_id, pending)
+                    public = _public_result(pending)
+                    # The interrupt proves execution; the update commits on resume.
+                    public["trace"].append("await_approval")
+                    return public
+                state = cast(
+                    CaseState, self._graph.get_state(self._config(thread_id)).values
+                )
+                return self._finish(state)
+            except Exception:
+                cached = self._get_pending_cache(thread_id)
+                return self._checkpoint_failure(cached if cached is not None else state)
 
     def resume(self, decision: str, thread_id: str, action_id: str) -> "WorkflowResult":
         if (
@@ -212,14 +297,27 @@ class WorkflowRuntime:
                 "Invalid approval decision, thread, or action ID; no submission was requested."
             )
         with self._lock(thread_id):
-            pending = self._pending(thread_id)
+            if self._is_blocked(thread_id):
+                return self._failure(
+                    "This thread requires application reconciliation before further requests."
+                )
+            try:
+                pending = self._pending(thread_id)
+            except Exception:
+                fallback = self._get_pending_cache(thread_id)
+                return self._checkpoint_failure(
+                    fallback
+                    if fallback is not None
+                    else new_request_state(thread_id, "")
+                )
             if pending is None or pending["action_id"] != action_id:
                 return self._failure(
                     "The approval is stale, repeated, or does not match this thread/action."
                 )
-            if decision == "approve":
-                self._session._allow(pending)
+            state = pending
             try:
+                if decision == "approve":
+                    self._session._allow(pending)
                 self._graph.invoke(
                     Command(
                         resume={
@@ -230,9 +328,13 @@ class WorkflowRuntime:
                     ),
                     self._config(thread_id),
                 )
+                state = cast(
+                    CaseState, self._graph.get_state(self._config(thread_id)).values
+                )
+                return self._finish(state)
+            except Exception:
+                return self._checkpoint_failure(
+                    state, uncertain_submission=decision == "approve"
+                )
             finally:
                 self._session.revoke(thread_id)
-            final = cast(
-                CaseState, self._graph.get_state(self._config(thread_id)).values
-            )
-            return self._finish(final)

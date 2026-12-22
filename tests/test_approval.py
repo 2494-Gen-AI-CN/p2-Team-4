@@ -53,6 +53,21 @@ class Demo:
         )
 
 
+def assert_idle_context(runtime, thread="A"):
+    snapshot = runtime._graph.get_state(runtime._config(thread))
+    assert snapshot.next == () and not any(t.interrupts for t in snapshot.tasks)
+    state = snapshot.values
+    assert state["facts"] == {} and state["documents"] == []
+    assert state["approval"] is None and state["action_id"] is None
+    assert state["proposal"] is None and state["outcome"] is None
+    assert state["route"] is None and state["attempts"] == 0
+    assert state["draft"] == state["review_feedback"] == state["masked_message"] == ""
+    assert state["sources"] == [] and state["trace"] == []
+    assert state["request_id"] == ""
+    assert len(list(runtime._checkpointer.list(runtime._config(thread)))) == 1
+    return state
+
+
 def test_actual_interrupt_precedes_writer_and_token_is_stable():
     d = Demo()
     p = d.pause()
@@ -74,7 +89,7 @@ def test_actual_interrupt_precedes_writer_and_token_is_stable():
     assert d.h.logs[0]["outcome"] == "awaiting_approval"
     assert d.h.logs[-1]["outcome"] == "completed"
     assert {log["request_id"] for log in d.h.logs} == {p["request_id"]}
-    assert not d.runtime._graph.get_state(d.runtime._config("A")).values
+    assert_idle_context(d.runtime)
 
 
 def test_reject_and_repeated_decisions_never_write():
@@ -243,13 +258,12 @@ def test_masked_memory_and_terminal_checkpoint_cleanup():
     d.h.route = "reimbursement_request"
     p = d.pause(message="Submit it")
     d.resume(p, "reject")
-    memory = d.runtime._memory.get("A")
+    memory = assert_idle_context(d.runtime)
     assert memory["claim_id"] == "EXP001"
     assert memory["facts"] == {} and memory["proposal"] is None
     payload = json.dumps([memory, d.h.logs, d.h.calls])
     assert "qa@example.invalid" not in payload and "555-0100" not in payload
-    assert d.runtime._memory.get("B") is None
-    assert not list(d.runtime._checkpointer.list(d.runtime._config("A")))
+    assert not d.runtime._graph.get_state(d.runtime._config("B")).values
 
 
 def test_missing_runtime_and_forged_user_approval_do_not_write():
@@ -355,3 +369,531 @@ def test_real_exp07_reviewer_integrates_with_checkpointed_approval():
     assert p["outcome"] == "awaiting_approval" and semantic.calls
     assert d.writes == []
     assert d.resume(p)["outcome"] == "completed" and len(d.writes) == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("claim_id", "EXP002"),
+        ("category", "transport"),
+        ("amount", 36),
+        ("receipt_present", False),
+        ("days_since_expense", 6),
+    ],
+)
+def test_changed_authoritative_facts_invalidate_entire_approval(field, value):
+    d = Demo()
+    p = d.pause()
+    d.h.claim[field] = value
+    result = d.resume(p)
+    assert result["outcome"] == "escalated"
+    assert result["request_id"] == p["request_id"]
+    assert result["proposal"] is None and result["action_id"] is None
+    assert d.writes == []
+    assert d.h.count("lookup") == 2
+    assert {row["request_id"] for row in d.h.logs} == {p["request_id"]}
+    assert d.h.logs[-1]["outcome"] == "escalated"
+    assert d.resume(p)["outcome"] == "escalated" and d.writes == []
+
+
+def test_reported_over_limit_missing_receipt_mutation_never_submits():
+    d = Demo()
+    p = d.pause()
+    d.h.claim.update(amount=65, receipt_present=False)
+    assert d.resume(p)["outcome"] == "escalated"
+    assert d.writes == []
+
+
+@pytest.mark.parametrize("failure", ["missing", "exception", "malformed"])
+def test_resume_lookup_failure_never_submits(failure):
+    d = Demo()
+    p = d.pause()
+    if failure == "missing":
+        d.h.claim = None
+    elif failure == "exception":
+        d.h.failures.add("lookup")
+    else:
+        d.h.claim["receipt_present"] = "true"
+    result = d.resume(p)
+    assert result["outcome"] == "escalated" and d.writes == []
+    assert result["request_id"] == p["request_id"]
+    assert "SECRET" not in json.dumps(result)
+    assert "example.invalid" not in json.dumps(result)
+
+
+def test_unchanged_authoritative_facts_are_reread_before_single_submission():
+    d = Demo()
+    p = d.pause()
+    assert d.h.count("lookup") == 1
+    assert d.resume(p)["outcome"] == "completed"
+    assert d.h.count("lookup") == 2 and len(d.writes) == 1
+    assert d.resume(p)["outcome"] == "escalated"
+    assert d.h.count("lookup") == 2 and len(d.writes) == 1
+    assert d.runtime._pending_cache == {}
+
+
+@pytest.mark.parametrize(
+    "decision,thread,action",
+    [("approve", "B", "same"), ("approve", "A", "stale"), ("reject", "A", "same")],
+)
+def test_unauthorized_or_rejected_resume_does_not_even_refresh_claim(
+    decision, thread, action
+):
+    d = Demo()
+    p = d.pause()
+    token = p["action_id"] if action == "same" else action
+    d.runtime.resume(decision, thread, token)
+    assert d.h.count("lookup") == 1 and d.writes == []
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("category", "transport"), ("receipt_present", False), ("days_since_expense", 6)],
+)
+def test_application_grant_binds_all_reviewed_facts(field, value):
+    d = Demo()
+    d.pause()
+    state = d.runtime._pending("A")
+    d.runtime._session._allow(state)
+    state.update(approval="approve", outcome=None)
+    tampered = copy.deepcopy(state)
+    tampered["facts"][field] = value
+    assert not d.runtime._session.consume(tampered)
+    assert d.runtime._session.consume(state)
+    assert not d.runtime._session.consume(state)
+
+
+def test_legacy_writer_cannot_close_mutation_after_revalidation(monkeypatch):
+    """Document the OPEN writer-level race; a reread is not atomic submission."""
+    d = Demo()
+    original = d.runtime._adapters.submit_claim
+
+    def racing_writer(claim_id, action_id, approved=False):
+        # This happens after the action node has checked the old record.
+        d.h.claim.update(amount=65, receipt_present=False)
+        return original(claim_id, action_id, approved=approved)
+
+    d.runtime = WorkflowRuntime(replace(d.h.adapters(), submit_claim=racing_writer))
+    p = d.pause()
+    result = d.resume(p)
+    assert result["outcome"] == "completed" and len(d.writes) == 1
+    assert d.h.claim["amount"] == 65 and not d.h.claim["receipt_present"]
+    # Person 3 must add transactional expected-snapshot comparison to close this.
+
+
+@pytest.mark.parametrize("field", ["amount", "days_since_expense"])
+@pytest.mark.parametrize(
+    "number", [10**30, 10**100, 1 << 64], ids=["10pow30", "10pow100", "uint64overflow"]
+)
+def test_oversized_integers_escalate_before_checkpointing(field, number):
+    d = Demo()
+    d.h.claim[field] = number
+    result = d.pause()
+    assert result["outcome"] == "escalated" and d.writes == []
+    assert d.h.logs[-1]["request_id"] == result["request_id"]
+    assert d.h.logs[-1]["outcome"] == "escalated"
+    assert_idle_context(d.runtime)
+    d.h.claim[field] = 35 if field == "amount" else 5
+    assert d.pause()["outcome"] == "awaiting_approval"
+
+
+@pytest.mark.parametrize(
+    "amount", [0, 35, 35.50, 40, 40.01, 200, 200.01, 9007199254740993, (1 << 64) - 1]
+)
+def test_checkpoint_compatible_amounts_preserve_value_without_rounding(amount):
+    d = Demo()
+    d.h.route = "claim_lookup"
+    d.h.claim["amount"] = amount
+    result = d.pause()
+    assert result["outcome"] == "completed"
+    recorded = d.h.logs[-1]["facts"]["amount"]
+    assert recorded == amount and type(recorded) is type(amount)
+    assert d.writes == []
+
+
+def test_largest_supported_expense_age_has_controlled_eligibility_outcome():
+    d = Demo()
+    d.h.claim["days_since_expense"] = (1 << 64) - 1
+    assert d.pause()["outcome"] == "escalated" and d.writes == []
+
+
+def test_actual_checkpoint_serializer_failure_is_sanitized_audited_and_recoverable(
+    monkeypatch,
+):
+    d = Demo()
+    serializer = d.runtime._checkpointer.serde
+    original = serializer.dumps_typed
+    failed = []
+
+    def fail_once(value):
+        if isinstance(value, dict) and value.get("amount") == 35 and not failed:
+            failed.append(True)
+            raise TypeError("SERIALIZER_SECRET qa@example.invalid")
+        return original(value)
+
+    monkeypatch.setattr(serializer, "dumps_typed", fail_once)
+    result = d.pause()
+    assert failed and result["outcome"] == "escalated" and d.writes == []
+    assert "SERIALIZER_SECRET" not in json.dumps(result)
+    assert "example.invalid" not in json.dumps(result)
+    assert d.h.logs[-1]["request_id"] == result["request_id"]
+    assert result["action_id"] is None and result["proposal"] is None
+    assert d.pause()["outcome"] == "awaiting_approval"
+
+
+def test_checkpoint_read_failure_during_resume_preserves_audit_identity(monkeypatch):
+    d = Demo()
+    p = d.pause()
+    original = d.runtime._checkpointer.get_tuple
+
+    def broken(config):
+        raise OSError("CHECKPOINT_SECRET qa@example.invalid")
+
+    monkeypatch.setattr(d.runtime._checkpointer, "get_tuple", broken)
+    result = d.resume(p)
+    assert result["outcome"] == "escalated" and d.writes == []
+    assert result["request_id"] == p["request_id"]
+    assert d.h.logs[-1]["outcome"] == "escalated"
+    assert "CHECKPOINT_SECRET" not in json.dumps(result)
+    monkeypatch.setattr(d.runtime._checkpointer, "get_tuple", original)
+    # Context compaction also needs a checkpoint read. A persistent read outage
+    # therefore quarantines this thread instead of silently discarding context.
+    assert d.pause()["outcome"] == "escalated"
+    assert d.pause("B")["outcome"] == "awaiting_approval"
+
+
+def test_checkpoint_cleanup_failure_quarantines_thread_and_revokes_grant(monkeypatch):
+    d = Demo()
+    p = d.pause()
+
+    def broken(thread):
+        raise OSError("CLEANUP_SECRET")
+
+    monkeypatch.setattr(d.runtime._checkpointer, "delete_thread", broken)
+    result = d.resume(p)
+    assert result["outcome"] == "escalated" and len(d.writes) == 1
+    assert (
+        "reconciliation" in result["answer"]
+        and "CLEANUP_SECRET" not in result["answer"]
+    )
+    assert d.resume(p)["outcome"] == "escalated"
+    assert d.pause()["outcome"] == "escalated" and len(d.writes) == 1
+    assert d.runtime._session._grants == {}
+
+
+def test_failure_after_graph_submission_never_automatically_replays(monkeypatch):
+    d = Demo()
+    p = d.pause()
+    invoke = d.runtime._graph.invoke
+
+    def fail_after_invoke(*args, **kwargs):
+        invoke(*args, **kwargs)
+        raise OSError("FINAL_CHECKPOINT_SECRET")
+
+    monkeypatch.setattr(d.runtime._graph, "invoke", fail_after_invoke)
+    result = d.resume(p)
+    assert result["request_id"] == p["request_id"]
+    assert result["outcome"] == "escalated" and len(d.writes) == 1
+    assert "do not retry" in result["answer"].lower()
+    assert "FINAL_CHECKPOINT_SECRET" not in result["answer"]
+    assert d.resume(p)["outcome"] == "escalated" and len(d.writes) == 1
+
+
+def test_checkpoint_and_audit_failure_remain_sanitized(monkeypatch):
+    d = Demo()
+
+    def broken(config):
+        raise OSError("PRIVATE_CHECKPOINT_DETAILS")
+
+    monkeypatch.setattr(d.runtime._checkpointer, "get_tuple", broken)
+    d.h.failures.add("audit")
+    result = d.pause()
+    assert result["outcome"] == "escalated" and d.writes == []
+    assert "PRIVATE_CHECKPOINT_DETAILS" not in json.dumps(result)
+    assert "SECRET" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("field", ["amount", "days_since_expense"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "negative",
+        "nan",
+        "infinity",
+        "negative_infinity",
+        "decimal",
+        "string",
+        "boolean",
+        "none",
+    ],
+)
+def test_invalid_numeric_types_fail_before_pending_or_write(field, kind):
+    from decimal import Decimal
+
+    values = {
+        "negative": -1,
+        "nan": float("nan"),
+        "infinity": float("inf"),
+        "negative_infinity": -float("inf"),
+        "decimal": Decimal("35.50"),
+        "string": "35",
+        "boolean": True,
+        "none": None,
+    }
+    d = Demo()
+    d.h.claim[field] = values[kind]
+    result = d.pause()
+    assert result["outcome"] == "escalated" and d.writes == []
+    assert result["action_id"] is None and result["proposal"] is None
+    assert d.h.logs[-1]["outcome"] == "escalated"
+
+
+def test_fractional_expense_age_stays_invalid():
+    d = Demo()
+    d.h.claim["days_since_expense"] = 5.5
+    assert d.pause()["outcome"] == "escalated" and d.writes == []
+
+
+def test_completed_history_is_stored_in_actual_langgraph_checkpoint():
+    d = Demo()
+    d.h.route = "claim_lookup"
+    result = d.pause(message="Show EXP001 qa@example.invalid +1 (416) 555-0100")
+    assert result["outcome"] == "completed"
+    context = assert_idle_context(d.runtime)
+    checkpoint = d.runtime._checkpointer.get_tuple(d.runtime._config("A"))
+    assert checkpoint.checkpoint["channel_values"]["messages"] == context["messages"]
+    assert checkpoint.checkpoint["channel_values"]["claim_id"] == "EXP001"
+    assert "[EMAIL]" in context["messages"][0]["content"]
+    assert "[PHONE]" in context["messages"][0]["content"]
+    stored = json.dumps(checkpoint, default=str)
+    assert "qa@example.invalid" not in stored and "555-0100" not in stored
+    assert result["request_id"] not in stored
+    assert not hasattr(d.runtime, "_memory")
+    assert d.h.count("audit") == 1  # context update executes no audit node
+
+
+def test_checkpoint_follow_up_preserves_history_and_resets_every_request(monkeypatch):
+    d = Demo()
+    d.h.route = "claim_lookup"
+    first = d.pause(message="Show EXP001")
+    previous = copy.deepcopy(assert_idle_context(d.runtime))
+    inputs = []
+    invoke = d.runtime._graph.invoke
+
+    def recording_invoke(state, *args, **kwargs):
+        inputs.append(copy.deepcopy(state))
+        return invoke(state, *args, **kwargs)
+
+    monkeypatch.setattr(d.runtime._graph, "invoke", recording_invoke)
+    d.h.classification = {"route": "claim_lookup", "claim_id": None}
+    second = d.pause(message="What about its receipt?")
+    assert second["outcome"] == "completed" and "EXP001" in second["answer"]
+    assert second["request_id"] != first["request_id"]
+    initial = inputs[0]
+    assert initial["messages"][:-1] == previous["messages"]
+    assert initial["claim_id"] == "EXP001"
+    assert initial["request_id"] == second["request_id"]
+    assert initial["route"] is None and initial["outcome"] is None
+    assert initial["attempts"] == 0 and initial["trace"] == []
+    assert initial["facts"] == {} and initial["documents"] == []
+    assert initial["proposal"] is None and initial["action_id"] is None
+    assert initial["approval"] is None and initial["supported"] is False
+    assert initial["draft"] == initial["review_feedback"] == ""
+    assert_idle_context(d.runtime)
+
+
+def test_checkpoint_memory_keeps_two_different_claim_histories_isolated():
+    from tests.test_routing import CLAIMS
+
+    d = Demo()
+    d.h.route = "claim_lookup"
+    d.pause("A", "Show EXP001")
+    d.h.claim = copy.deepcopy(CLAIMS["EXP003"])
+    d.h.claim_id = "EXP003"
+    d.pause("B", "Show EXP003")
+    d.h.classification = {"route": "claim_lookup", "claim_id": None}
+    d.h.claim = copy.deepcopy(CLAIMS["EXP001"])
+    a = d.pause("A", "What about its receipt?")
+    d.h.claim = copy.deepcopy(CLAIMS["EXP003"])
+    b = d.pause("B", "What about its receipt?")
+    assert a["outcome"] == b["outcome"] == "completed"
+    assert "EXP001" in a["answer"] and "EXP003" in b["answer"]
+    assert assert_idle_context(d.runtime, "A")["claim_id"] == "EXP001"
+    assert assert_idle_context(d.runtime, "B")["claim_id"] == "EXP003"
+    assert d.writes == []
+
+
+def test_completed_context_cannot_resume_an_old_approved_action():
+    d = Demo()
+    pending = d.pause()
+    d.resume(pending)
+    context = assert_idle_context(d.runtime)
+    serialized = json.dumps(
+        list(d.runtime._checkpointer.list(d.runtime._config("A"))), default=str
+    )
+    assert pending["action_id"] not in serialized
+    assert pending["request_id"] not in serialized
+    assert context["claim_id"] == "EXP001"
+    assert d.runtime._pending_cache == {} and d.runtime._session._grants == {}
+    assert d.resume(pending)["outcome"] == "escalated" and len(d.writes) == 1
+    assert_idle_context(d.runtime)
+
+
+def test_pending_checkpoint_is_not_compacted_or_replaced_before_decision():
+    d = Demo()
+    d.h.route = "claim_lookup"
+    d.pause(message="Show EXP001")
+    d.h.route = "reimbursement_request"
+    pending = d.pause(message="Submit it")
+    snapshot = d.runtime._pending("A")
+    assert snapshot["facts"]["claim_id"] == "EXP001"
+    assert snapshot["action_id"] == pending["action_id"] and d.writes == []
+    assert d.pause(message="Submit EXP002")["outcome"] == "escalated"
+    assert d.runtime._pending("A") == snapshot
+    assert d.resume(pending, "reject")["outcome"] == "rejected"
+    assert_idle_context(d.runtime)
+    assert d.writes == []
+
+
+def test_idle_checkpoint_write_failure_is_sanitized_and_can_recover(monkeypatch):
+    d = Demo()
+    d.h.route = "claim_lookup"
+    update = d.runtime._graph.update_state
+    failed = []
+
+    def fail_once(*args, **kwargs):
+        if not failed:
+            failed.append(True)
+            raise OSError("CONTEXT_SECRET qa@example.invalid")
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(d.runtime._graph, "update_state", fail_once)
+    result = d.pause(message="Show EXP001")
+    assert failed and result["outcome"] == "escalated" and d.writes == []
+    assert "CONTEXT_SECRET" not in json.dumps(result)
+    assert "example.invalid" not in json.dumps(result)
+    assert {row["request_id"] for row in d.h.logs} == {result["request_id"]}
+    assert_idle_context(d.runtime)
+    assert d.pause(message="Show EXP001")["outcome"] == "completed"
+
+
+def test_context_write_failure_after_submission_blocks_replay(monkeypatch):
+    d = Demo()
+    pending = d.pause()
+    update = d.runtime._graph.update_state
+    failed = []
+
+    def fail_once(*args, **kwargs):
+        if not failed:
+            failed.append(True)
+            raise OSError("POST_SUBMIT_CONTEXT_SECRET")
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(d.runtime._graph, "update_state", fail_once)
+    result = d.resume(pending)
+    assert result["outcome"] == "escalated" and len(d.writes) == 1
+    assert result["request_id"] == pending["request_id"]
+    assert "do not retry" in result["answer"].lower()
+    assert "POST_SUBMIT_CONTEXT_SECRET" not in result["answer"]
+    assert_idle_context(d.runtime)
+    assert d.runtime._session._grants == {}
+    assert d.resume(pending)["outcome"] == "escalated"
+    assert d.pause()["outcome"] == "escalated" and len(d.writes) == 1
+
+
+def test_permanent_context_write_failure_blocks_only_affected_thread(monkeypatch):
+    d = Demo()
+    d.h.route = "claim_lookup"
+    update = d.runtime._graph.update_state
+
+    def broken(config, *args, **kwargs):
+        if config["configurable"]["thread_id"] == "A":
+            raise OSError("PRIVATE_CONTEXT_FAILURE")
+        return update(config, *args, **kwargs)
+
+    monkeypatch.setattr(d.runtime._graph, "update_state", broken)
+    assert d.pause("A", "Show EXP001")["outcome"] == "escalated"
+    assert d.pause("A", "Show EXP001")["outcome"] == "escalated"
+    assert not d.runtime._graph.get_state(d.runtime._config("A")).values
+    assert d.pause("B", "Show EXP001")["outcome"] == "completed"
+    assert_idle_context(d.runtime, "B")
+    assert d.writes == []
+
+
+def test_concurrent_cross_thread_runs_and_resumes_isolate_tools_and_audits():
+    from threading import Lock
+    from tests.test_routing import CLAIMS
+
+    h = Harness("reimbursement_request")
+    lock = Lock()
+    writes: list[tuple[str, str, bool]] = []
+    audits: list[dict[str, object]] = []
+    claims = {
+        "EXP001": copy.deepcopy(CLAIMS["EXP001"]),
+        "EXP003": copy.deepcopy(CLAIMS["EXP003"]),
+    }
+
+    def lookup(claim_id):
+        if claim_id not in claims:
+            raise KeyError(claim_id)
+        return copy.deepcopy(claims[claim_id])
+
+    def submit(claim_id, action_id, approved=False):
+        with lock:
+            writes.append((claim_id, action_id, approved))
+        return {"status": "completed", "action_id": action_id, "message": "ok"}
+
+    def write_log(state):
+        with lock:
+            audits.append(copy.deepcopy(state))
+
+    class ConcurrentClassifier:
+        def classify(self, messages):
+            text = messages[-1]["content"]
+            if "EXP003" in text:
+                return {"route": "reimbursement_request", "claim_id": "EXP003"}
+            return {"route": "reimbursement_request", "claim_id": "EXP001"}
+
+    adapters = replace(
+        h.adapters(),
+        classifier=ConcurrentClassifier(),
+        lookup_claim=lookup,
+        submit_claim=submit,
+        write_log=write_log,
+    )
+    runtime = WorkflowRuntime(adapters)
+
+    def run_thread(thread_id, claim_id, decision):
+        paused = run_workflow(f"Submit {claim_id}", thread_id, runtime=runtime)
+        resumed = resume_workflow(
+            decision, thread_id, paused["action_id"], runtime=runtime
+        )
+        return paused, resumed
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(run_thread, "A", "EXP001", "approve")
+        fut_b = pool.submit(run_thread, "B", "EXP003", "reject")
+        (pa, ra), (pb, rb) = fut_a.result(), fut_b.result()
+
+    assert pa["outcome"] == pb["outcome"] == "awaiting_approval"
+    assert pa["action_id"] != pb["action_id"]
+    assert ra["outcome"] == "completed" and rb["outcome"] == "rejected"
+    assert writes == [("EXP001", pa["action_id"], True)]
+    by_thread = {row["thread_id"]: row for row in audits}
+    assert set(by_thread) == {"A", "B"}
+    assert assert_idle_context(runtime, "A")["claim_id"] == "EXP001"
+    assert assert_idle_context(runtime, "B")["claim_id"] == "EXP003"
+
+
+def test_nullable_route_escalation_audits_cleanly_without_corrupting_idle_context():
+    d = Demo()
+    d.h.route = "claim_lookup"
+    assert d.pause("A", "Show EXP001")["outcome"] == "completed"
+    blank = d.pause("A", "   ")
+    assert blank["route"] is None and blank["outcome"] == "escalated"
+    assert blank["action_id"] is None and blank["proposal"] is None
+    assert d.h.logs[-1]["route"] is None and d.h.logs[-1]["outcome"] == "escalated"
+    assert d.h.logs[-1]["request_id"] == blank["request_id"]
+    assert assert_idle_context(d.runtime, "A")["claim_id"] == "EXP001"
+    assert d.pause("B", "Show EXP001")["outcome"] == "completed"
+    assert d.writes == []
