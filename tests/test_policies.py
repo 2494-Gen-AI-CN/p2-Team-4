@@ -21,8 +21,9 @@ CATEGORIES = frozenset(
     {"meal", "hotel", "transport", "general", "approval", "prohibited"}
 )
 BASELINE_IDS = tuple(f"POL-{n:03d}" for n in range(1, 8))
-ID_PATTERN = re.compile(r"^POL-\d{3}$")
-POLICY_REF_PATTERN = re.compile(r"POL-\d{3}")
+# [0-9], not \d: \d also matches Unicode digits, which EXP-02's ingestion rejects.
+ID_PATTERN = re.compile(r"^POL-[0-9]{3}$")
+POLICY_REF_PATTERN = re.compile(r"POL-[0-9]{3}")
 ALLOWED_CAD_AMOUNTS = {"40", "200"}
 ALLOWED_NUMBERS = {"30", "40", "200"}
 CAD_AMOUNT_PATTERN = re.compile(
@@ -151,8 +152,19 @@ def test_non_object_record_fails(corpus):
 
 
 @pytest.mark.parametrize(
-    "bad_id", ["POL-1", "POL-0011", "pol-011", "POL_011", " POL-011"]
-)
+    "bad_id",
+    [
+        "POL-1",
+        "POL-0011",
+        "pol-011",
+        "POL_011",
+        " POL-011",
+        "POL-\uff19\uff10\uff11",
+        "POL-\u0669\u0660\u0661",
+    ],
+    ids=["short", "long", "lowercase", "underscore", "leading_space",
+         "full_width_digits", "arabic_indic_digits"],
+)  # fmt: skip
 def test_bad_id_format_fails(corpus, bad_id):
     corpus[10]["id"] = bad_id
     with pytest.raises(ValueError, match="does not match POL-###"):
@@ -193,31 +205,116 @@ def test_missing_baseline_policy_fails(corpus, removed_id):
         validate_corpus(remaining)
 
 
-# --- baseline rules (robust content checks, not exact sentences) ---
+# --- baseline rules (exact reviewed text) ---
 
-BASELINE_RULES = [
-    ("POL-001", "meal", [r"\bCAD 40\b", r"\bper meal\b", r"\binclusive\b"]),
-    (
-        "POL-002",
-        "hotel",
-        [r"\bCAD 200\b", r"\b(one|single)[- ]night\b", r"\binclusive\b"],
+# Reviewed category and wording of the frozen rules. Keyword checks missed changes such as
+# "optional" approval, so any edit to these policies must also be made here on purpose.
+BASELINE_POLICIES = {
+    "POL-001": (
+        "meal",
+        "Meal expenses have a maximum reimbursable amount of CAD 40 per meal, "
+        "inclusive of the limit. A meal costing more than CAD 40 must be escalated "
+        "for manual review. A receipt is required and eligible claims still require"
+        " human approval.",
     ),
-    ("POL-003", "general", [r"\breceipt is required\b", r"\bevery\b.*\bclaim\b"]),
-    ("POL-004", "general", [r"\b30 (calendar )?days\b", r"\bincluding day 30\b"]),
-    ("POL-005", "prohibited", [r"\balcohol\b", r"\bnot reimbursable\b"]),
-    ("POL-006", "approval", [r"\bhuman approval\b", r"\bbefore\b"]),
-    ("POL-007", "approval", [r"\bexceed\b.*\blimit\b", r"\bescalated?\b"]),
-]
+    "POL-002": (
+        "hotel",
+        "Hotel expenses are limited to a single-night stay in this prototype. The "
+        "maximum amount for one night is CAD 200, inclusive. Amounts above CAD 200 "
+        "are escalated for manual review. A receipt is required.",
+    ),
+    "POL-003": (
+        "general",
+        "A receipt is required for every expense claim, regardless of category or "
+        "amount. If a receipt is missing, escalate the claim for manual review; do "
+        "not submit it automatically.",
+    ),
+    "POL-004": (
+        "general",
+        "An expense claim must be submitted within 30 calendar days of the expense,"
+        " including day 30. A claim older than 30 days is escalated. Negative days "
+        "are invalid.",
+    ),
+    "POL-005": (
+        "prohibited",
+        "Alcohol purchases are not reimbursable. Reject claims in the alcohol "
+        "category and do not create a reimbursement submission for them.",
+    ),
+    "POL-006": (
+        "approval",
+        "All eligible reimbursement submissions require explicit human approval "
+        "before the simulated submission is written. An eligible or reviewed claim "
+        "is not yet approved. Human rejection stops the workflow without a write.",
+    ),
+    "POL-007": (
+        "approval",
+        "Claims that exceed an applicable meal or hotel expense limit must be "
+        "escalated for manual review. The assistant must not automatically submit "
+        "an over-limit claim, even if a receipt is present.",
+    ),
+}
 
 
-@pytest.mark.parametrize(("policy_id", "category", "patterns"), BASELINE_RULES)
-def test_baseline_rule(by_id, policy_id, category, patterns):
+def validate_baseline(records) -> None:
+    """Raise ValueError naming the first baseline policy that differs from the review."""
+    by_policy_id = {record["id"]: record for record in records}
+    for policy_id, (category, content) in BASELINE_POLICIES.items():
+        record = by_policy_id[policy_id]
+        if record["category"] != category:
+            raise ValueError(f"{policy_id} category differs from the reviewed baseline")
+        if record["content"] != content:
+            raise ValueError(f"{policy_id} text differs from the reviewed baseline")
+
+
+def test_every_baseline_policy_is_pinned():
+    assert tuple(BASELINE_POLICIES) == BASELINE_IDS
+
+
+@pytest.mark.parametrize("policy_id", BASELINE_IDS)
+def test_baseline_rule(by_id, policy_id):
     record = by_id[policy_id]
-    assert record["category"] == category
-    for pattern in patterns:
-        assert re.search(pattern, record["content"], re.IGNORECASE), (
-            f"{policy_id} content does not match {pattern!r}"
-        )
+    assert (record["category"], record["content"]) == BASELINE_POLICIES[policy_id]
+
+
+def test_real_corpus_matches_the_baseline(real_corpus):
+    validate_baseline(real_corpus)
+
+
+@pytest.mark.parametrize(
+    ("policy_id", "reviewed", "changed"),
+    [
+        (
+            "POL-003",
+            "for every expense claim, regardless of category or amount",
+            "for every hotel expense claim",
+        ),
+        (
+            "POL-004",
+            "A claim older than 30 days is escalated",
+            "A claim older than 30 days is still eligible",
+        ),
+        (
+            "POL-006",
+            "require explicit human approval before",
+            "may optionally receive human approval before",
+        ),
+        (
+            "POL-007",
+            "must be escalated for manual review",
+            "must not be escalated for manual review",
+        ),
+    ],
+    ids=["receipt_only_for_some", "late_claim_allowed", "approval_optional",
+         "over_limit_not_escalated"],
+)  # fmt: skip
+def test_changed_baseline_rule_fails(corpus, policy_id, reviewed, changed):
+    """Each change keeps the old keywords, so only the exact text catches it."""
+    record = next(record for record in corpus if record["id"] == policy_id)
+    assert reviewed in record["content"]
+    record["content"] = record["content"].replace(reviewed, changed)
+    validate_corpus(corpus)
+    with pytest.raises(ValueError, match=f"{policy_id} text differs"):
+        validate_baseline(corpus)
 
 
 # --- consistency across the whole corpus ---
@@ -310,7 +407,7 @@ def policies_doc() -> str:
 
 
 def test_doc_lists_at_least_five_example_questions(policies_doc):
-    examples = re.findall(r"^- .+\?\s*→\s*POL-\d{3}", policies_doc, re.MULTILINE)
+    examples = re.findall(r"^- .+\?\s*→\s*POL-[0-9]{3}", policies_doc, re.MULTILINE)
     assert len(examples) >= 5
 
 
