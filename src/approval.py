@@ -6,7 +6,7 @@ restart loses pending requests. Production durability/authentication is separate
 
 from copy import deepcopy
 from threading import RLock
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
@@ -18,6 +18,13 @@ from src.state import CaseState, ClaimFacts, new_request_state
 if TYPE_CHECKING:
     from src.graph import WorkflowResult
     from src.nodes import WorkflowAdapters
+
+
+class ApprovalReceipt(TypedDict):
+    thread_id: str
+    request_id: str
+    action_id: str
+    result: "WorkflowResult"
 
 
 class ApprovalSession:
@@ -131,6 +138,9 @@ class WorkflowRuntime:
         # Fallback audit identity only; these snapshots never authorize resume.
         self._pending_cache: dict[str, CaseState] = {}
         self._blocked: set[str] = set()
+        # Session-local public results only, separate from checkpoint memory.
+        # Never use a receipt to authorize a replay or infer an uncertain write.
+        self._receipts: dict[tuple[str, str, str], WorkflowResult] = {}
 
     def _lock(self, thread_id: str) -> RLock:
         with self._registry_lock:
@@ -156,6 +166,27 @@ class WorkflowRuntime:
     def _pop_pending_cache(self, thread_id: str) -> None:
         with self._registry_lock:
             self._pending_cache.pop(thread_id, None)
+
+    def get_approval_status(
+        self, thread_id: str, request_id: str, action_id: str
+    ) -> ApprovalReceipt | None:
+        """Read a confirmed result without invoking the graph, writer or audit."""
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (thread_id, request_id, action_id)
+        ):
+            return None
+        with self._lock(thread_id):
+            with self._registry_lock:
+                result = self._receipts.get((thread_id, request_id, action_id))
+                if result is None:
+                    return None
+                return ApprovalReceipt(
+                    thread_id=thread_id,
+                    request_id=request_id,
+                    action_id=action_id,
+                    result=deepcopy(result),
+                )
 
     @staticmethod
     def _config(thread_id: str) -> RunnableConfig:
@@ -315,6 +346,7 @@ class WorkflowRuntime:
                     "The approval is stale, repeated, or does not match this thread/action."
                 )
             state = pending
+            receipt_key = (thread_id, pending["request_id"], action_id)
             try:
                 if decision == "approve":
                     self._session._allow(pending)
@@ -331,7 +363,13 @@ class WorkflowRuntime:
                 state = cast(
                     CaseState, self._graph.get_state(self._config(thread_id)).values
                 )
-                return self._finish(state)
+                public = self._finish(state)
+                # Failed/uncertain acknowledgments and checkpoint/audit errors
+                # cannot establish an authoritative completion receipt.
+                if public["outcome"] in ("completed", "rejected"):
+                    with self._registry_lock:
+                        self._receipts[receipt_key] = deepcopy(public)
+                return public
             except Exception:
                 return self._checkpoint_failure(
                     state, uncertain_submission=decision == "approve"

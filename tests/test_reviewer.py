@@ -83,6 +83,90 @@ def test_hard_rules_cannot_be_overridden(category, amount, days, receipt, decisi
 
 
 @pytest.mark.parametrize(
+    "draft",
+    [
+        "EXP001 is recommended for approval. The CAD 40 limit applies.",
+        "If a receipt is missing, claims are held.",
+        "When a receipt is missing, claims require manual review.",
+        "Claims must be submitted within 30 days since the expense.",
+    ],
+)
+def test_policy_rules_are_not_mistaken_for_record_contradictions(draft):
+    s = state()
+    s["draft"] = draft
+    fake = Fake()
+    assert review_draft(s, reviewer=fake)["decision"] == "pass"
+    assert len(fake.calls) == 1  # Semantic review still runs.
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "EXP001: CAD 40.",
+        "EXP001 amount is CAD 40.",
+        "The claim amount is CAD 40.",
+        "EXP001 receipt missing.",
+        "EXP001 is 30 days old.",
+    ],
+)
+def test_explicit_wrong_claim_facts_still_retry_even_when_values_are_policy_limits(
+    draft,
+):
+    s = state()
+    s["draft"] = draft
+    fake = Fake()
+    assert review_draft(s, reviewer=fake)["decision"] == "retry"
+    assert fake.calls == []
+
+
+def test_reviewer_nova_schema_and_bounded_retries_on_lazy_client(monkeypatch):
+    import boto3
+
+    calls = []
+
+    class Client:
+        def converse(self, **kwargs):
+            schema = kwargs["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+            assert set(schema) == {"type", "properties", "required"}
+            assert set(schema["required"]) == {"decision", "feedback"}
+            return {
+                "stopReason": "tool_use",
+                "output": {
+                    "message": {
+                        "content": [
+                            {
+                                "toolUse": {
+                                    "name": "review_draft",
+                                    "input": {"decision": "pass", "feedback": ""},
+                                }
+                            }
+                        ]
+                    }
+                },
+            }
+
+    class Session:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def client(self, service, **kwargs):
+            assert service == "bedrock-runtime"
+            assert kwargs["config"].retries == {
+                "mode": "standard",
+                "total_max_attempts": 3,
+            }
+            return Client()
+
+    monkeypatch.setattr(boto3, "Session", Session)
+    monkeypatch.setenv("AWS_PROFILE", "test-profile")
+    monkeypatch.setenv("AWS_REGION", "ca-central-1")
+    provider = BedrockReviewer()
+    assert calls == []
+    assert review_draft(state(), reviewer=provider)["decision"] == "pass"
+    assert calls == [{"profile_name": "test-profile", "region_name": "ca-central-1"}]
+
+
+@pytest.mark.parametrize(
     "field,value",
     [
         ("amount", True),

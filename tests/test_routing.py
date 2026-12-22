@@ -103,7 +103,7 @@ class Harness:
         self.record("reviewer", state)
         return self.reviews[min(self.count("reviewer") - 1, len(self.reviews) - 1)]
 
-    def submit(self, claim_id, action_id, approved=False):
+    def submit(self, claim_id, action_id, approved=False, *, approved_claim):
         self.record("submit", claim_id, action_id, approved)
         raise AssertionError("EXP-06 must never invoke the writer")
 
@@ -260,6 +260,66 @@ def test_malformed_or_uncited_answers_escalate(raw):
     h.answers = [raw]
     result = h.run()
     assert_public(result, "policy_question", "escalated")
+
+
+@pytest.mark.parametrize(
+    "message,category,filtered_id,general_id",
+    [
+        (
+            "How many days do I have to submit a taxi receipt?",
+            "transport",
+            "POL-009",
+            "POL-004",
+        ),
+        ("What if I lost my hotel receipt?", "hotel", "POL-002", "POL-003"),
+    ],
+)
+def test_category_questions_include_general_policy_evidence(
+    message, category, filtered_id, general_id
+):
+    h = Harness()
+
+    def retrieve(query, k=3, category=None):
+        h.record("retrieve", query, k, category)
+        return [copy.deepcopy(POLICIES[filtered_id if category else general_id])]
+
+    h.answers = [
+        {
+            "answer": "See the supplied general policy.",
+            "sources": [general_id],
+            "supported": True,
+        }
+    ]
+    result = run_workflow(
+        message, "A", adapters=replace(h.adapters(), retrieve_documents=retrieve)
+    )
+    assert result["outcome"] == "answered"
+    assert [h.args("retrieve", i)[1:] for i in range(2)] == [(3, category), (3, None)]
+    assert {d["id"] for d in h.args("generate")[1]} == {filtered_id, general_id}
+    assert h.count("submit") == 0
+
+
+def test_filtered_and_general_results_deduplicate_identical_chunks():
+    h = Harness()
+    assert h.run()["outcome"] == "answered"
+    assert h.count("retrieve") == 2
+    assert len(h.args("generate")[1]) == 1
+
+
+def test_failed_general_search_cannot_produce_a_partial_supported_answer():
+    h = Harness()
+
+    def retrieve(query, k=3, category=None):
+        if category is None:
+            raise OSError("SECRET qa@example.invalid")
+        return [copy.deepcopy(POLICIES["POL-001"])]
+
+    result = run_workflow(
+        "Meal limit?", "A", adapters=replace(h.adapters(), retrieve_documents=retrieve)
+    )
+    assert result["outcome"] == "escalated"
+    assert h.count("generate") == h.count("submit") == 0
+    assert "SECRET" not in json.dumps(result)
     assert h.count("reviewer") == 0
 
 

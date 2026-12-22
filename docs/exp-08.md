@@ -247,3 +247,52 @@ The Person 3 contract proposal above is prepared only, not sent or implemented:
 and claim uniqueness checks and insertion. A version conflict must produce zero
 new rows. The current legacy signature is unchanged. Its shared-file concurrency
 and nullable-route audit/UI gaps remain dependency blockers, not batch 1 fixes.
+
+## Badr review corrections and integration verification (2026-12-22)
+
+Inherited the latest EXP-05/06/07 corrections without discarding the earlier local
+approval/checkpoint fixes. The one-use grant binds request/action/thread identity
+and all five verified facts. The action forwards a separate deep copy through the
+keyword-only `approved_claim` writer contract, after its own fresh-record check.
+The writer remains responsible for comparing that approved snapshot under its
+persistence lock; no snapshot is reconstructed from the proposal or fresh lookup.
+
+`WorkflowRuntime.get_approval_status(thread_id, request_id, action_id)` returns
+a copied session-local receipt for a confirmed completed/rejected decision. It
+never calls the graph, writer or audit. Missing, pending, mismatched, cross-session
+and uncertain outcomes return None. Failed acknowledgments, audit failures and
+checkpoint errors are not converted into completion receipts. Receipts contain
+only the masked public result, survive ordinary conversation checkpoint cleanup,
+and never authorize replay. Process restart discards them.
+
+`src.graph.build_adapters(**options)` lazily delegates to EXP-29's
+`src.runtime.build_adapters`, validates the returned adapter type, and has no mock
+fallback. EXP-29 provider dependencies/configuration still need integration; the
+wrapper itself makes no implicit live calls. Review escalations now identify the
+verified reimbursement claim and amount without exposing raw reviewer feedback.
+
+Verification used Python 3.12.10 and the existing environment, with no installs or
+live AWS requests:
+
+- EXP-08 full suite: 542 passed. Ruff lint/format and strict mypy passed before
+  final publication checks; installed-environment pip check passed.
+- Separate combined checkout with unchanged published EXP-09/10/11/12 files:
+  default pytest suite 646 passed, 96 subtests passed.
+- EXP-12 offline scenario runner: 12/12 passed, using the actual graph, tools,
+  audit and temporary storage with deterministic model/retrieval substitutes.
+- Dedicated EXP-12 integration file: seven test methods passed, but four subtests
+  fail at tests/exp12_integration.py:133 because they require a writer call for
+  changed claims. The earlier graph guard deliberately rejects these before the
+  writer (zero calls and zero writes). Do not weaken that guard to satisfy the
+  outdated call-count assertion. Pranav's test was left unchanged.
+- Additional actual UI/runtime/writer/audit probes recovered lost approve/reject
+  responses through the new receipt API without replay. An injected record change
+  after the graph check was rejected by the real writer before persistence.
+
+Combined teammate revisions: EXP-09 a488cc09284b7f7122e8e2143b10233603d830de;
+EXP-10 4efc4ac28541466b8da043e94c64124aa8c50b1a;
+EXP-11 de45add4c2a189e4c3eb3d7ed1b0a65e174a60d5;
+EXP-12 23263116a92e44e3ca9715f658f30426011d1dc1.
+
+The combined checks do not establish live Bedrock quality, Chroma retrieval,
+AWS retry recovery, restart durability or distributed exactly-once behaviour.

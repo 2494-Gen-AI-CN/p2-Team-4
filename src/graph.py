@@ -2,7 +2,8 @@
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Literal, TypedDict, cast
+from importlib import import_module
+from typing import Any, Literal, TypedDict, cast
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
@@ -30,6 +31,18 @@ class WorkflowResult(TypedDict):
     trace: list[str]
     action_id: str | None
     proposal: Proposal | None
+
+
+def build_adapters(**options: Any) -> WorkflowAdapters:
+    """Lazy handoff to EXP-29's configured team factory; no silent mock fallback."""
+    module = import_module("src.runtime")
+    factory = getattr(module, "build_adapters", None)
+    if not callable(factory):
+        raise RuntimeError("The runtime adapter factory is unavailable.")
+    adapters: object = factory(**options)
+    if not isinstance(adapters, WorkflowAdapters):
+        raise TypeError("The runtime adapter factory returned invalid configuration.")
+    return adapters
 
 
 @dataclass

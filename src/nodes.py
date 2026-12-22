@@ -52,7 +52,12 @@ class AnswerGenerator(Protocol):
 
 class Submitter(Protocol):
     def __call__(
-        self, claim_id: str, action_id: str, approved: bool = False
+        self,
+        claim_id: str,
+        action_id: str,
+        approved: bool = False,
+        *,
+        approved_claim: ClaimFacts,
     ) -> object: ...
 
 
@@ -343,6 +348,20 @@ class WorkflowNodes:
                 raise BoundaryError(
                     "Policy retrieval did not respect the category filter."
                 )
+            if category is not None:
+                # General receipt/deadline/approval policies may answer a
+                # category-specific question. Preserve both searches, validating
+                # and deduplicating evidence through the same boundary.
+                general = _documents(
+                    _call(
+                        self.adapters.retrieve_documents,
+                        "General policy retrieval is unavailable or failed.",
+                        state["masked_message"],
+                        k=3,
+                        category=None,
+                    )
+                )
+                docs = _documents([*docs, *general])
             if state["route"] == "reimbursement_request":
                 missing = sorted(
                     set(required_policy_ids(state)) - {doc["id"] for doc in docs}
@@ -471,8 +490,13 @@ class WorkflowNodes:
                 # evidence support flag as a control-flow signal.
                 return Command(update=state, goto="draft")
             elif review.decision == "escalate":
+                details = ""
+                if state["route"] == "reimbursement_request":
+                    details = f"{state['facts']['claim_id']}: CAD {state['facts']['amount']}. "
                 return Command(
-                    update=escalate(state, "The request requires manual review."),
+                    update=escalate(
+                        state, details + "The request requires manual review."
+                    ),
                     goto="audit",
                 )
             elif review.decision == "reject":
@@ -541,8 +565,8 @@ class WorkflowNodes:
             )
         try:
             # Only the authoritative lookup adapter may refresh these facts.
-            # This narrows the stale-approval window; the legacy writer cannot
-            # atomically compare the snapshot, so a subsequent race remains.
+            # The writer also compares the approved snapshot at its persistence
+            # boundary; never reconstruct it from this fresh lookup or the UI.
             raw_claim = _call(
                 self.adapters.lookup_claim,
                 "The approved claim could not be revalidated; no submission was requested.",
@@ -563,6 +587,7 @@ class WorkflowNodes:
                 state["facts"]["claim_id"],
                 state["action_id"],
                 approved=True,
+                approved_claim=deepcopy(state["facts"]),
             )
             result = _validated(
                 _Submission,

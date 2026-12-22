@@ -26,13 +26,21 @@ class Demo:
     def __init__(self):
         self.h = Harness("reimbursement_request")
         self.writes = []
+        self.approved_snapshots = []
         self.result = "completed"
         self.fail_writer = False
         self.runtime = WorkflowRuntime(
             replace(self.h.adapters(), submit_claim=self.write)
         )
 
-    def write(self, claim_id, action_id, approved=False):
+    def write(self, claim_id, action_id, approved=False, *, approved_claim):
+        self.approved_snapshots.append(copy.deepcopy(approved_claim))
+        if approved_claim != self.h.claim:
+            return {
+                "status": "escalated",
+                "action_id": action_id,
+                "message": "Changed claim",
+            }
         self.writes.append((claim_id, action_id, approved))
         if self.fail_writer:
             raise OSError("SECRET qa@example.invalid")
@@ -51,6 +59,136 @@ class Demo:
         return resume_workflow(
             decision, thread, pending["action_id"], runtime=self.runtime
         )
+
+
+@pytest.mark.parametrize(
+    "decision,outcome", [("approve", "completed"), ("reject", "rejected")]
+)
+def test_confirmed_decision_receipt_recovers_lost_response_without_replay(
+    decision, outcome
+):
+    d = Demo()
+    pending = d.pause()
+    key = ("A", pending["request_id"], pending["action_id"])
+    assert d.runtime.get_approval_status(*key) is None
+    terminal = d.resume(pending, decision)
+    assert terminal["outcome"] == outcome
+    calls_before = copy.deepcopy(d.h.calls)
+    writes_before = copy.deepcopy(d.writes)
+    receipt = d.runtime.get_approval_status(*key)
+    assert receipt == {
+        "thread_id": "A",
+        "request_id": key[1],
+        "action_id": key[2],
+        "result": terminal,
+    }
+    assert receipt["result"]["action_id"] is None
+    assert receipt["result"]["proposal"] is None
+    receipt["result"]["answer"] = "tampered"
+    receipt["result"]["trace"].clear()
+    assert d.runtime.get_approval_status(*key)["result"] == terminal
+    assert d.h.calls == calls_before and d.writes == writes_before
+    assert d.resume(pending)["outcome"] == "escalated"
+    assert d.writes == writes_before
+    assert d.runtime.get_approval_status(*key)["result"] == terminal
+
+
+def test_approval_receipts_require_exact_session_thread_request_and_action():
+    d = Demo()
+    pending = d.pause()
+    terminal = d.resume(pending)
+    key = ("A", pending["request_id"], pending["action_id"])
+    for invalid in [
+        ("B", key[1], key[2]),
+        ("A", "wrong", key[2]),
+        ("A", key[1], "wrong"),
+        (None, key[1], key[2]),
+        ("", key[1], key[2]),
+    ]:
+        assert d.runtime.get_approval_status(*invalid) is None
+    assert Demo().runtime.get_approval_status(*key) is None
+    assert d.runtime.get_approval_status(*key)["result"] == terminal
+
+
+@pytest.mark.parametrize("failure", ["io", "ack", "checkpoint"])
+def test_uncertain_submission_never_creates_a_completion_receipt(monkeypatch, failure):
+    d = Demo()
+    pending = d.pause()
+    if failure == "io":
+        d.fail_writer = True
+    elif failure == "ack":
+        d.result = {"status": "completed", "action_id": "wrong", "message": "SECRET"}
+    else:
+
+        def broken(*args, **kwargs):
+            raise OSError("SECRET qa@example.invalid")
+
+        monkeypatch.setattr(d.runtime._checkpointer, "delete_thread", broken)
+    assert d.resume(pending)["outcome"] == "escalated"
+    assert (
+        d.runtime.get_approval_status("A", pending["request_id"], pending["action_id"])
+        is None
+    )
+
+
+def test_writer_gets_an_isolated_complete_approved_snapshot():
+    d = Demo()
+    seen = []
+
+    def writer(claim_id, action_id, approved=False, *, approved_claim):
+        assert approved is True and approved_claim == d.h.claim
+        seen.append(copy.deepcopy(approved_claim))
+        approved_claim.clear()  # A writer cannot corrupt graph/checkpoint facts.
+        return {"status": "completed", "action_id": action_id, "message": "ok"}
+
+    d.runtime = WorkflowRuntime(replace(d.h.adapters(), submit_claim=writer))
+    pending = d.pause()
+    assert d.resume(pending)["outcome"] == "completed"
+    assert seen == [d.h.claim]
+    assert d.h.logs[-1]["facts"] == d.h.claim
+
+
+def test_review_escalation_identifies_verified_claim_and_amount_without_writing():
+    d = Demo()
+    d.h.claim.update(claim_id="EXP002", amount=65)
+    d.h.claim_id = "EXP002"
+    d.h.reviews = [{"decision": "escalate", "feedback": "SECRET qa@example.invalid"}]
+    result = d.pause(message="Submit EXP002")
+    assert result["outcome"] == "escalated"
+    assert "EXP002" in result["answer"] and "CAD 65" in result["answer"]
+    assert (
+        "SECRET" not in result["answer"] and "example.invalid" not in result["answer"]
+    )
+    assert result["action_id"] is None and result["proposal"] is None
+    assert d.writes == []
+
+
+def test_lazy_graph_adapter_factory_delegates_without_enabling_implicit_live_calls(
+    monkeypatch,
+):
+    import sys
+    import types
+    from src.graph import build_adapters
+
+    calls = []
+    configured = Harness().adapters()
+    module = types.ModuleType("src.runtime")
+
+    def factory(**options):
+        calls.append(options)
+        return configured
+
+    module.build_adapters = factory
+    monkeypatch.setitem(sys.modules, "src.runtime", module)
+    assert calls == []
+    assert build_adapters(claims_path="fictional.csv") is configured
+    assert calls == [{"claims_path": "fictional.csv"}]
+    module.build_adapters = lambda **options: None
+    with pytest.raises(TypeError, match="invalid configuration"):
+        build_adapters()
+    del module.build_adapters
+    with pytest.raises(RuntimeError, match="factory is unavailable"):
+        build_adapters()
 
 
 def assert_idle_context(runtime, thread="A"):
@@ -448,7 +586,13 @@ def test_unauthorized_or_rejected_resume_does_not_even_refresh_claim(
 
 @pytest.mark.parametrize(
     "field,value",
-    [("category", "transport"), ("receipt_present", False), ("days_since_expense", 6)],
+    [
+        ("claim_id", "EXP003"),
+        ("amount", 36),
+        ("category", "transport"),
+        ("receipt_present", False),
+        ("days_since_expense", 6),
+    ],
 )
 def test_application_grant_binds_all_reviewed_facts(field, value):
     d = Demo()
@@ -463,22 +607,25 @@ def test_application_grant_binds_all_reviewed_facts(field, value):
     assert not d.runtime._session.consume(state)
 
 
-def test_legacy_writer_cannot_close_mutation_after_revalidation(monkeypatch):
-    """Document the OPEN writer-level race; a reread is not atomic submission."""
+def test_writer_receives_approved_snapshot_despite_race_after_revalidation():
+    """The writer can reject a mutation after the graph's fresh lookup."""
     d = Demo()
     original = d.runtime._adapters.submit_claim
 
-    def racing_writer(claim_id, action_id, approved=False):
+    def racing_writer(claim_id, action_id, approved=False, *, approved_claim):
         # This happens after the action node has checked the old record.
         d.h.claim.update(amount=65, receipt_present=False)
-        return original(claim_id, action_id, approved=approved)
+        return original(
+            claim_id, action_id, approved=approved, approved_claim=approved_claim
+        )
 
     d.runtime = WorkflowRuntime(replace(d.h.adapters(), submit_claim=racing_writer))
     p = d.pause()
     result = d.resume(p)
-    assert result["outcome"] == "completed" and len(d.writes) == 1
+    assert result["outcome"] == "escalated" and d.writes == []
     assert d.h.claim["amount"] == 65 and not d.h.claim["receipt_present"]
-    # Person 3 must add transactional expected-snapshot comparison to close this.
+    assert d.approved_snapshots[0]["amount"] == 35
+    assert d.approved_snapshots[0]["receipt_present"] is True
 
 
 @pytest.mark.parametrize("field", ["amount", "days_since_expense"])
@@ -838,7 +985,8 @@ def test_concurrent_cross_thread_runs_and_resumes_isolate_tools_and_audits():
             raise KeyError(claim_id)
         return copy.deepcopy(claims[claim_id])
 
-    def submit(claim_id, action_id, approved=False):
+    def submit(claim_id, action_id, approved=False, *, approved_claim):
+        assert approved_claim == claims[claim_id]
         with lock:
             writes.append((claim_id, action_id, approved))
         return {"status": "completed", "action_id": action_id, "message": "ok"}
