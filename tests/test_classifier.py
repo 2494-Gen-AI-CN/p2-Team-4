@@ -115,7 +115,6 @@ def test_uncertainty_is_not_a_normal_out_of_scope_result():
         "Show EXP-001",
         "Show EXP12A",
         "Show ABC001",
-        "Show exp001",
         "What about EXP01 and its receipt?",
         "What about EXP１２３ and its receipt?",
         "What about EXP 001 and its receipt?",
@@ -382,6 +381,9 @@ def test_configured_client_created_only_on_invocation(monkeypatch):
 
         def client(self, service, **kwargs):
             assert service == "bedrock-runtime"
+            config = kwargs["config"]
+            assert config.retries == {"mode": "standard", "total_max_attempts": 3}
+            assert config.connect_timeout == 5 and config.read_timeout == 30
             return client
 
     monkeypatch.setattr(boto3, "Session", FakeSession)
@@ -416,3 +418,131 @@ def test_malformed_prior_context_is_a_sanitized_escalation(previous):
     assert_escalated(result)
     assert fake.messages is None
     assert "example.invalid" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Is CAD40 the meal limit?",
+        "Is cad40 the meal limit?",
+        "When does a claim expire?",
+        "When does a claim EXPIRE?",
+        "What about expiry?",
+        "Show expiration rules",
+    ],
+)
+def test_policy_vocabulary_reaches_classifier(message):
+    fake = FakeClassifier({"route": "policy_question", "claim_id": None})
+    result = classify_request(message, "A", classifier=fake)
+    assert fake.messages is not None
+    assert result["route"] == "policy_question" and result["outcome"] is None
+    assert result["claim_id"] is None
+
+
+@pytest.mark.parametrize(
+    "message,route,expected",
+    [
+        ("Show exp001", "claim_lookup", "EXP001"),
+        ("Show Exp003", "claim_lookup", "EXP003"),
+        ("Show exp001 and EXP001", "claim_lookup", "EXP001"),
+        ("submit exp001", "reimbursement_request", "EXP001"),
+        ("Submit EXP001 please", "reimbursement_request", "EXP001"),
+        ("Please submit exp001 please.", "reimbursement_request", "EXP001"),
+        ("Submit exp003 for reimbursement please!", "reimbursement_request", "EXP003"),
+        ("Submit it please", "reimbursement_request", "EXP001"),
+    ],
+)
+@pytest.mark.parametrize("model_id", [None, "canonical"])
+def test_case_insensitive_references_and_polite_commands(
+    message, route, expected, model_id
+):
+    old = prior_state()
+    old.update(approval="approve", action_id="old", outcome="completed", attempts=2)
+    fake = FakeClassifier(
+        {"route": route, "claim_id": expected if model_id == "canonical" else None}
+    )
+    result = classify_request(message, "A", old, fake)
+    assert fake.messages is not None
+    assert result["route"] == route and result["claim_id"] == expected
+    assert result["outcome"] is None and result["attempts"] == 0
+    assert result["approval"] is None and result["action_id"] is None
+    assert result["proposal"] is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Do not submit exp001 please",
+        "How do I submit exp001 please?",
+        "If eligible, submit exp001 please",
+        "Submit exp001 please and exp002",
+        "Submit exp001 please, then submit again",
+        "Submit exp001 please do not submit",
+        "Submit exp001/2 please",
+        "Submit exp001_ please",
+        "Submit exp001 and Exp002 please",
+        "Submit EXP１２３ please",
+    ],
+)
+def test_politeness_and_case_support_do_not_authorize_ambiguous_actions(message):
+    assert_escalated(
+        classify(
+            message,
+            {"route": "reimbursement_request", "claim_id": "EXP001"},
+            prior_state(),
+        )
+    )
+
+
+@pytest.mark.parametrize("thread,old", [("A", None), ("B", prior_state())])
+def test_polite_follow_up_still_requires_same_thread_context(thread, old):
+    assert_escalated(
+        classify(
+            "Submit it please",
+            {"route": "reimbursement_request", "claim_id": None},
+            old,
+            thread,
+        )
+    )
+
+
+def test_case_insensitive_reference_does_not_accept_model_disagreement():
+    assert_escalated(
+        classify(
+            "Show exp003",
+            {"route": "claim_lookup", "claim_id": "EXP001"},
+            prior_state(),
+        )
+    )
+    # User spelling is normalized; the model output contract stays canonical.
+    assert_escalated(
+        classify("Show exp001", {"route": "claim_lookup", "claim_id": "exp001"})
+    )
+
+
+def test_nova_wire_schema_is_supported_and_local_validation_stays_strict():
+    client = FakeConverse()
+    result = classify_request("Show EXP001", "A", classifier=BedrockClassifier(client))
+    assert result["route"] == "claim_lookup"
+    schema = client.kwargs["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+    assert set(schema) == {"type", "properties", "required"}
+    assert schema["type"] == "object"
+    assert set(schema["required"]) == {"route", "claim_id"}
+    assert set(schema["properties"]) == {"route", "claim_id"}
+    bad = FakeConverse(
+        [
+            {
+                "toolUse": {
+                    "name": "classify_request",
+                    "input": {
+                        "route": "claim_lookup",
+                        "claim_id": "EXP001",
+                        "approved": True,
+                    },
+                }
+            }
+        ]
+    )
+    assert_escalated(
+        classify_request("Show EXP001", "A", classifier=BedrockClassifier(bad))
+    )
