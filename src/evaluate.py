@@ -278,13 +278,15 @@ def compute_cost(
 def _default_retrieve() -> Retrieve:
     from src.retrieval import retrieve_documents
 
-    return retrieve_documents
+    retrieve: Retrieve = retrieve_documents
+    return retrieve
 
 
 def _default_generate() -> Generate:
     from src.rag import generate_answer
 
-    return generate_answer
+    generate: Generate = generate_answer
+    return generate
 
 
 def _live_models() -> dict[str, str]:
@@ -599,7 +601,10 @@ def _default_workflow() -> Callable[[str, str, Any], Mapping[str, Any]]:
     memory = ThreadMemory()
 
     def workflow(message: str, thread_id: str, adapters: Any) -> Mapping[str, Any]:
-        return run_workflow(message, thread_id, adapters=adapters, memory=memory)
+        result: Mapping[str, Any] = run_workflow(
+            message, thread_id, adapters=adapters, memory=memory
+        )
+        return result
 
     return workflow
 
@@ -607,7 +612,10 @@ def _default_workflow() -> Callable[[str, str, Any], Mapping[str, Any]]:
 def _wrap_adapters(
     adapters: Any, k: int, submissions_path: Path
 ) -> tuple[Any, _FixedK | None, _CountingSubmit | None]:
-    if not dataclasses.is_dataclass(adapters) or isinstance(adapters, type):
+    # Checked outside the if: is_dataclass() would narrow adapters to a type with no
+    # fields, and mypy would then reject the attribute access below.
+    is_instance = dataclasses.is_dataclass(adapters) and not isinstance(adapters, type)
+    if not is_instance:
         raise TypeError(
             "make_adapters must return a dataclass instance (WorkflowAdapters)"
         )
