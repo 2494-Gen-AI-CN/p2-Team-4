@@ -65,9 +65,12 @@ class BedrockReviewer:
             ).client(
                 "bedrock-runtime",
                 config=Config(
-                    connect_timeout=5, read_timeout=30, retries={"max_attempts": 0}
+                    connect_timeout=5,
+                    read_timeout=30,
+                    retries={"mode": "standard", "total_max_attempts": 3},
                 ),
             )
+        schema = ReviewOutput.model_json_schema()
         response = self._client.converse(
             modelId="amazon.nova-lite-v1:0",
             system=[{"text": REVIEWER_SYSTEM_PROMPT}],
@@ -81,7 +84,12 @@ class BedrockReviewer:
                         "toolSpec": {
                             "name": "review_draft",
                             "description": "Review only; perform no action.",
-                            "inputSchema": {"json": ReviewOutput.model_json_schema()},
+                            "inputSchema": {
+                                "json": {
+                                    key: schema[key]
+                                    for key in ("type", "properties", "required")
+                                }
+                            },
                         }
                     }
                 ],
@@ -297,11 +305,29 @@ def review_draft(
                 allowed.add(Decimal(40))
             if "POL-002" in sources:
                 allowed.add(Decimal(200))
-        if values - allowed or (mentioned and values and actual not in values):
+        if values - allowed:
             return _fault(state, f"Correct the amount to CAD {facts['amount']}.")
-        receipt_words = re.findall(
-            r"\breceipt\s+(?:is\s+)?(present|missing|true|false)\b", draft, re.I
+        # A cited policy limit need not repeat the claim amount. Still reject
+        # amounts explicitly bound to the claim, even if they equal a policy cap.
+        claim_amounts = re.findall(
+            r"\b(?:EXP[0-9]{3}(?:['’]s)?(?:\s+(?:amount|cost|total))?|"
+            r"(?:the|this|that|its)\s+(?:claim\s+)?(?:amount|cost|total))"
+            r"\s*(?:(?:is|was|of)\s*|[:(]\s*)?"
+            r"(?:CAD\s*\$?\s*|\$\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
+            draft,
+            re.I,
         )
+        if any(Decimal(amount) != actual for amount in claim_amounts):
+            return _fault(state, f"Correct the amount to CAD {facts['amount']}.")
+        clauses = re.split(r"[;\n]|(?<=[.!?])\s+", draft)
+        receipt_words = [
+            word
+            for clause in clauses
+            if not re.match(r"\s*(?:if|when|unless)\b", clause, re.I)
+            for word in re.findall(
+                r"\breceipt\s+(?:is\s+)?(present|missing|true|false)\b", clause, re.I
+            )
+        ]
         if any(
             (word.lower() in ("present", "true")) != facts["receipt_present"]
             for word in receipt_words
@@ -309,7 +335,14 @@ def review_draft(
             return _fault(
                 state, "Correct the receipt status to match the verified record."
             )
-        ages = re.findall(r"\b([0-9]+)\s+days?\s+(?:since|old)\b", draft, re.I)
+        ages = [
+            match[1]
+            for clause in clauses
+            for match in re.finditer(
+                r"\b([0-9]+)\s+days?\s+(?:since|old)\b", clause, re.I
+            )
+            if not re.search(r"\b(?:within|up to)\s*$", clause[: match.start()], re.I)
+        ]
         if any(
             Decimal(age) != Decimal(str(facts["days_since_expense"])) for age in ages
         ):

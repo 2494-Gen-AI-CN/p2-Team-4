@@ -333,6 +333,20 @@ class WorkflowNodes:
                 raise BoundaryError(
                     "Policy retrieval did not respect the category filter."
                 )
+            if category is not None:
+                # General receipt/deadline/approval policies may answer a
+                # category-specific question. Preserve both searches, validating
+                # and deduplicating evidence through the same boundary.
+                general = _documents(
+                    _call(
+                        self.adapters.retrieve_documents,
+                        "General policy retrieval is unavailable or failed.",
+                        state["masked_message"],
+                        k=3,
+                        category=None,
+                    )
+                )
+                docs = _documents([*docs, *general])
             if state["route"] == "reimbursement_request":
                 missing = sorted(
                     set(required_policy_ids(state)) - {doc["id"] for doc in docs}

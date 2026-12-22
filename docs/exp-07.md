@@ -55,3 +55,15 @@ Amounts and expense ages share checkpoint-safe numeric validation without silent
 float conversion. The explicit reviewer payload annotation fixes the strict mypy
 inference error. The seven new reviewer regressions cover these corrections.
 Approval and transactional writer safety remain EXP-08/EXP-09 responsibilities.
+
+## Badr review corrections (2026-12-22)
+
+Inherited the latest EXP-05/06 fixes and boto3 1.44.18. Reviewer requests now
+use only Nova-supported top-level schema fields and three total SDK standard
+attempts; local structured-output validation stays strict. Correct policy-limit,
+conditional receipt and deadline statements reach semantic review without a false
+retry. Explicit wrong claim amounts, receipt status and expense ages still retry;
+eligibility hard rules and the two-draft ceiling are unchanged.
+
+The full offline suite passes 423 tests. These tests use deterministic providers;
+actual Nova behavior, throttling recovery and live integration are not verified.
