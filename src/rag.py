@@ -44,7 +44,7 @@ _INLINE_POLICY_ID = re.compile(r"\bPOL-[A-Za-z0-9_-]+", re.I)
 
 
 class WorkerError(RuntimeError):
-    """The model provider or network call failed; the cause is chained."""
+    """Model setup, the provider or the network failed; the cause is chained."""
 
 
 class WorkerOutputError(ValueError):
@@ -159,16 +159,35 @@ def _apply_mask(mask: Callable[[str], str], text: str) -> str:
 
 
 def _mask_value(mask: Callable[[str], str], value: object) -> object:
-    """Mask strings at any depth; walk dicts, lists and tuples; keep other scalars."""
+    """Mask strings at any depth, including dict keys; keep other scalars.
+
+    Sets become lists, so two items that mask to the same token are both kept.
+    """
     if isinstance(value, str):
         return _apply_mask(mask, value)
     if isinstance(value, dict):
-        return {key: _mask_value(mask, item) for key, item in value.items()}
-    if isinstance(value, list):
+        return _mask_dict(mask, value)
+    if isinstance(value, (list, set, frozenset)):
         return [_mask_value(mask, item) for item in value]
     if isinstance(value, tuple):
         return tuple(_mask_value(mask, item) for item in value)
     return value
+
+
+def _mask_dict(
+    mask: Callable[[str], str], value: Mapping[Any, object]
+) -> dict[Any, object]:
+    """Mask keys and values; number keys that mask to the same token, losing none."""
+    masked: dict[Any, object] = {}
+    for key, item in value.items():
+        base = _mask_value(mask, key)
+        if isinstance(base, (list, tuple)):
+            base = str(base)
+        name, count = base, 2
+        while name in masked:
+            name, count = f"{base} ({count})", count + 1
+        masked[name] = _mask_value(mask, item)
+    return masked
 
 
 def _is_refusal(answer: str) -> bool:
@@ -201,8 +220,9 @@ def generate_answer(
     """Return exactly {"answer": str, "sources": list[str], "supported": bool}.
 
     Raises TypeError/ValueError for bad input, MaskUnavailableError when no mask
-    is available, WorkerError for provider failures, WorkerOutputError for
-    malformed output and CitationError for invalid or missing citations.
+    is available, WorkerError for model setup and provider failures,
+    WorkerOutputError for malformed output and CitationError for invalid or
+    missing citations.
     """
     _check_inputs(request, documents, facts, feedback)
     if not documents and not facts:
@@ -216,7 +236,9 @@ def generate_answer(
     masked_docs: list[Mapping[str, str]] = [
         {**doc, "content": _apply_mask(mask, doc["content"])} for doc in documents
     ]
-    masked_facts = {key: _mask_value(mask, value) for key, value in facts.items()}
+    # Masked before rendering: str() of a nested value escapes non-breaking spaces,
+    # which would hide a phone number from the mask.
+    masked_facts = _mask_dict(mask, facts)
     prompt = WORKER_PROMPT.invoke(
         {
             "request": format_request(_apply_mask(mask, request)),
@@ -226,7 +248,13 @@ def generate_answer(
         }
     )
 
-    runnable = model if model is not None else _default_model()
+    if model is not None:
+        runnable = model
+    else:
+        try:
+            runnable = _default_model()
+        except Exception as exc:
+            raise WorkerError("The answer model could not be set up.") from exc
     try:
         raw = runnable.invoke(prompt)
     except (ValidationError, OutputParserException) as exc:

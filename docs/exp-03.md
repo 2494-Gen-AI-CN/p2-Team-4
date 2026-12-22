@@ -52,9 +52,13 @@ result = generate_answer(
 ## Masking
 
 - The mask is applied to the request, the feedback, every string in facts at any depth,
-  each document's content, and the returned answer text. Fact values that are dicts, lists
-  or tuples are walked recursively, so `{"notes": {"contact": "..."}}` is masked too. Other
-  scalars (numbers, booleans, `None`) are left unchanged, and dict keys are not masked.
+  each document's content, and the returned answer text. In facts, dict keys are masked as
+  well as values, and dicts, lists, tuples and sets are walked recursively (sets are rendered
+  as lists). Other scalars (numbers, booleans, `None`) are left unchanged.
+- If two keys in one dict mask to the same token, the later ones are numbered (`[EMAIL]`,
+  `[EMAIL] (2)`), so no value is lost.
+- Facts are masked before they are rendered. Rendering a nested dict first would turn a
+  non-breaking space into `\xa0` and hide a phone number from the mask.
 - The default mask is `src.privacy.mask_pii` (EXP-05), imported lazily at call time. If it
   can't be imported, `MaskUnavailableError` is raised and nothing is sent. There is no
   unmasked fallback, and no second masking implementation lives in `src/`.
@@ -104,10 +108,13 @@ reject correct text such as "No payment has occurred."
 
 | Error | Base | Raised when |
 |---|---|---|
-| `WorkerError` | `RuntimeError` | The provider or network call fails (cause chained) |
+| `WorkerError` | `RuntimeError` | The default model can't be set up (for example a bad AWS profile), or the provider or network call fails (cause chained) |
 | `WorkerOutputError` | `ValueError` | The output doesn't fit the schema, including a parser failure inside the chain |
 | `CitationError` | `ValueError` | A citation is invented, undeclared or missing |
 | `MaskUnavailableError` | `RuntimeError` | `src.privacy.mask_pii` can't be imported |
+
+`WorkerError` messages are fixed text, so they never contain a profile name or other AWS
+details. Those are only in the chained cause.
 
 EXP-06's `_call` wrapper turns any exception from `generate_answer` into an escalation, so
 none of these produce a success-shaped result.
@@ -125,9 +132,14 @@ python -m pytest tests/test_grounded.py -q
 Offline tests use the fixtures in `tests/fixtures/worker_cases.json`, an injected fake
 model (`RunnableLambda`) and a stand-in mask. They need no AWS credentials.
 
-## Live smoke test
+## Live smoke tests
 
-`test_live_nova_lite_smoke` sends the fictional `valid_policy` case to Nova Lite. It is
-skipped unless `RUN_LIVE_BEDROCK=1`.
+Both send a fictional case to Nova Lite and are skipped unless `RUN_LIVE_BEDROCK=1`.
+
+- `test_live_nova_lite_smoke` sends `valid_policy`. It requires `supported=True`, `POL-001`
+  in `sources`, and CAD 40 as the only amount in the answer. Offline tests show that a refusal
+  and a wrong limit fail these checks.
+- `test_live_nova_lite_unsupported_smoke` sends `unsupported` (pet boarding) and requires the
+  exact refusal.
 
 **Status:** not yet run (account Bedrock quota is 0).

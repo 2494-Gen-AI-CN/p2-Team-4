@@ -2,7 +2,7 @@
 
 The fake model records the prompt it receives and returns a fixture's
 mock_output, so these tests check the chain plumbing and Python validation, not
-answer quality. The live Nova Lite smoke test at the bottom is skipped unless
+answer quality. The live Nova Lite smoke tests at the bottom are skipped unless
 RUN_LIVE_BEDROCK=1.
 """
 
@@ -12,10 +12,12 @@ import re
 import sys
 import types
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
 import pytest
+from botocore.exceptions import NoCredentialsError, ProfileNotFound
 from langchain_core.exceptions import OutputParserException
 from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -39,12 +41,27 @@ REFUSAL = {"answer": UNSUPPORTED_ANSWER, "sources": [], "supported": False}
 POL_001 = deepcopy(CASES["valid_policy"]["documents"][0])
 
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_PHONE = re.compile(r"\(?\b[2-9][0-9]{2}\)?[ .-]?[2-9][0-9]{2}[ .-]?[0-9]{4}\b")
+_PHONE = re.compile(r"\(?\b[2-9][0-9]{2}\)?[\s.-]?[2-9][0-9]{2}[\s.-]?[0-9]{4}\b")
 
 
 def stand_in_mask(text: str) -> str:
     """Test-only stand-in for src.privacy.mask_pii (EXP-05)."""
     return _PHONE.sub("[PHONE]", _EMAIL.sub("[EMAIL]", text))
+
+
+# The real mask is used too once EXP-05 is merged; this branch does not have it.
+MASKS = {"stand_in": stand_in_mask}
+try:
+    from src.privacy import mask_pii
+except ImportError:
+    pass
+else:
+    MASKS["mask_pii"] = mask_pii
+
+
+@pytest.fixture(params=list(MASKS))
+def any_mask(request):
+    return MASKS[request.param]
 
 
 class _Answer(BaseModel):
@@ -310,6 +327,77 @@ def test_nested_fact_pii_never_reaches_the_prompt(note):
     assert "[PHONE]" in fake.prompt
 
 
+EMAIL = "jordan.sample@example.com"
+PHONE = "416-555-0199"
+NBSP_PHONE = "416\u00a0555\u00a00199"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {EMAIL: 1, NBSP_PHONE: 2},
+        {EMAIL: PHONE, NBSP_PHONE: EMAIL},
+        {"contacts": {EMAIL: NBSP_PHONE, PHONE: EMAIL}},
+        {"log": [{"entry": {NBSP_PHONE: [EMAIL, {EMAIL: PHONE}]}}]},
+        {"log": ({(EMAIL, NBSP_PHONE): {NBSP_PHONE: {EMAIL: 1}}},)},
+        {"contacts": {EMAIL, NBSP_PHONE}},
+        {"contacts": {"group": frozenset({EMAIL, NBSP_PHONE})}},
+    ],
+    ids=["top_level_keys", "top_level_keys_and_values", "nested_keys_and_values",
+         "keys_inside_lists", "tuple_keys", "set_items", "nested_frozenset_items"],
+)  # fmt: skip
+def test_fact_key_and_value_pii_never_reaches_the_prompt(extra, any_mask):
+    fake = FakeModel(CASES["record_only"]["mock_output"])
+    facts = {**CASES["record_only"]["facts"], **extra}
+    generate_answer("Show EXP001", [], facts, "", model=fake.runnable, mask=any_mask)
+    record_facts = block(fake.prompt, "record_facts")
+    assert "jordan.sample" not in fake.prompt
+    # The last four digits catch every spacing, including a rendered "\\xa0".
+    assert "0199" not in fake.prompt
+    assert "[EMAIL]" in record_facts
+    assert "[PHONE]" in record_facts
+
+
+def test_claim_id_and_numeric_facts_are_unchanged_next_to_masked_keys(any_mask):
+    fake = FakeModel(CASES["record_only"]["mock_output"])
+    facts = {**CASES["record_only"]["facts"], EMAIL: {"EXP002": 35.5, 7: 4165550199}}
+    generate_answer("Show EXP001", [], facts, "", model=fake.runnable, mask=any_mask)
+    lines = block(fake.prompt, "record_facts").splitlines()
+    assert lines[2:] == [
+        "claim_id: EXP001",
+        "category: meal",
+        "amount: 35",
+        "receipt_present: True",
+        "days_since_expense: 5",
+        "[EMAIL]: {'EXP002': 35.5, 7: 4165550199}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("contacts", "expected"),
+    [
+        (
+            {"a@example.com": "first", "b@example.com": "second", "c@example.com": "third"},
+            {"[EMAIL]": "first", "[EMAIL] (2)": "second", "[EMAIL] (3)": "third"},
+        ),
+        (
+            {"[EMAIL] (2)": "literal", "a@example.com": "first", "b@example.com": "second"},
+            {"[EMAIL] (2)": "literal", "[EMAIL]": "first", "[EMAIL] (3)": "second"},
+        ),
+    ],
+    ids=["three_emails", "numbered_name_already_taken"],
+)  # fmt: skip
+def test_keys_that_mask_to_the_same_token_keep_every_value(contacts, expected):
+    fake = FakeModel(CASES["record_only"]["mock_output"])
+    facts = {**contacts, "nested": contacts}
+    generate_answer("Show EXP001", [], facts, "", model=fake.runnable,
+                    mask=stand_in_mask)  # fmt: skip
+    lines = block(fake.prompt, "record_facts").splitlines()
+    for key, value in expected.items():
+        assert f"{key}: {value}" in lines
+    assert f"nested: {expected}" in lines
+
+
 def test_non_string_facts_are_unchanged_by_masking():
     seen: list[str] = []
 
@@ -327,8 +415,11 @@ def test_non_string_facts_are_unchanged_by_masking():
     assert "receipt_present: True" in record_facts
     assert "extra: None" in record_facts
     assert "nested: {'days': 5, 'flags': [False, 1.5]}" in record_facts
-    # Only the request, the feedback and the returned answer are strings.
-    assert seen == ["Show EXP001", "", CASES["record_only"]["mock_output"]["answer"]]
+    # Only the keys, the request, the feedback and the returned answer are strings.
+    assert seen == [
+        "amount", "receipt_present", "extra", "nested", "days", "flags",
+        "Show EXP001", "", CASES["record_only"]["mock_output"]["answer"],
+    ]  # fmt: skip
 
 
 def test_answer_text_is_masked():
@@ -479,6 +570,69 @@ def test_default_model_output_is_still_strictly_validated(monkeypatch, tool_inpu
     assert len(client.requests) == 1
 
 
+# Default model setup failures
+
+SETUP_MESSAGE = "The answer model could not be set up."
+
+
+def test_unknown_aws_profile_raises_fixed_worker_error(monkeypatch, tmp_path):
+    """Real setup path: boto3 looks up the profile locally, with no network call."""
+    profile = "synthetic-profile"
+    empty = tmp_path / "empty"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(empty))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(empty))
+    monkeypatch.setenv("AWS_PROFILE", profile)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    calls: list[object] = []
+    monkeypatch.setattr(
+        "langchain_aws.ChatBedrockConverse._generate",
+        lambda *args, **kwargs: calls.append(args),
+    )
+    with pytest.raises(WorkerError) as info:
+        generate_answer("Meal limit?", [POL_001], {}, "", mask=stand_in_mask)
+    assert str(info.value) == SETUP_MESSAGE
+    assert profile not in str(info.value)
+    assert profile in str(info.value.__cause__)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ProfileNotFound(profile="synthetic-profile"), NoCredentialsError(), _validation_error()],
+    ids=["profile_not_found", "no_credentials", "validation_error"],
+)  # fmt: skip
+def test_setup_failure_is_worker_error_and_model_is_never_called(monkeypatch, error):
+    """Setup fails after the client exists, so a call would show up in requests."""
+    client, call = default_model_call(monkeypatch, CASES["valid_policy"]["mock_output"])
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(
+        "langchain_aws.ChatBedrockConverse.with_structured_output", fail
+    )
+    with pytest.raises(WorkerError) as info:
+        call()
+    assert str(info.value) == SETUP_MESSAGE
+    assert info.value.__cause__ is error
+    assert client.requests == []
+
+
+def test_missing_mask_is_reported_before_model_setup(monkeypatch):
+    setups: list[bool] = []
+
+    def fail():
+        setups.append(True)
+        raise NoCredentialsError
+
+    monkeypatch.setitem(sys.modules, "src.privacy", None)
+    monkeypatch.setattr("src.rag._default_model", fail)
+    with pytest.raises(MaskUnavailableError):
+        generate_answer("Meal limit?", [POL_001], {}, "")
+    assert setups == []
+
+
 # Prompt structure
 
 
@@ -565,23 +719,89 @@ def test_bad_input_raises_before_model(args, error):
     assert fake.prompts == []
 
 
-# Live smoke test (Bedrock, fictional data)
+# Live smoke tests (Bedrock, fictional data) and the offline tests of their checks
+
+_POLICY_ID = re.compile(r"\bPOL-[0-9]{3}\b")
+_NUMBER = re.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?")
+_CAD_40 = re.compile(r"(?:CAD\s*\$?|\$)\s*40\b|\b40(?:\.0+)?\s*CAD\b")
 
 
-@pytest.mark.skipif(
+def assert_meal_limit_answer(result: dict) -> None:
+    """Supported, cites POL-001, and CAD 40 is the only amount in the answer.
+
+    Accepts CAD 40, CAD $40, $40 and 40 CAD. Any other number fails, with or
+    without a currency; policy IDs are ignored.
+    """
+    assert_contract(result)
+    assert result["supported"] is True
+    assert "POL-001" in result["sources"]
+    text = _POLICY_ID.sub("", result["answer"])
+    assert _CAD_40.search(text), "the CAD 40 limit is missing"
+    assert not re.search(r"\bUSD?\b", text), "the limit is in the wrong currency"
+    numbers = {Decimal(number.replace(",", "")) for number in _NUMBER.findall(text)}
+    assert numbers == {Decimal(40)}, f"unexpected amounts: {numbers}"
+
+
+def _supported(answer: str, sources: tuple[str, ...] = ("POL-001",)) -> dict:
+    return {"answer": answer, "sources": list(sources), "supported": True}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "CAD 40 per meal.",
+        "The limit is CAD $40 per meal (POL-001).",
+        "$40 per meal, inclusive.",
+        "Up to 40 CAD per meal.",
+        "CAD 40.00 per meal; more than CAD 40, even slightly, is escalated.",
+    ],
+)
+def test_meal_limit_check_accepts_the_right_limit(answer):
+    assert_meal_limit_answer(_supported(answer))
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        REFUSAL,
+        _supported("CAD 999 per meal"),
+        _supported("CAD 400 per meal"),
+        _supported("CAD 40.50 per meal"),
+        _supported("CAD 1,040 per meal"),
+        _supported("$999 per meal"),
+        _supported("999 CAD per meal"),
+        _supported("CAD 999 per meal, not CAD 40"),
+        _supported("CAD 40 per meal, or 999 dollars with approval"),
+        _supported("USD $40 per meal"),
+        _supported("There is a meal limit."),
+        _supported("CAD 40 per meal", sources=("POL-002",)),
+    ],
+    ids=["refusal", "cad_999", "cad_400", "cad_40_50", "cad_1040", "dollar_999", "999_cad",
+         "wrong_then_right", "right_then_wrong", "usd", "no_amount", "wrong_source"],
+)  # fmt: skip
+def test_meal_limit_check_rejects_refusals_and_wrong_limits(result):
+    with pytest.raises(AssertionError):
+        assert_meal_limit_answer(result)
+
+
+live_bedrock = pytest.mark.skipif(
     os.environ.get("RUN_LIVE_BEDROCK") != "1",
     reason="live Bedrock smoke test; set RUN_LIVE_BEDROCK=1 to run",
 )
+
+
+def live_answer(case_id: str) -> dict:
+    """Send one fixture case to the real default model."""
+    case = CASES[case_id]
+    return generate_answer(case["request"], case["documents"], case["facts"],
+                           case["feedback"], mask=MASKS.get("mask_pii", stand_in_mask))  # fmt: skip
+
+
+@live_bedrock
 def test_live_nova_lite_smoke():
-    try:
-        from src.privacy import mask_pii as mask
-    except ImportError:
-        mask = stand_in_mask
-    case = CASES["valid_policy"]
-    result = generate_answer(case["request"], case["documents"], case["facts"],
-                             case["feedback"], mask=mask)  # fmt: skip
-    assert_contract(result)
-    if result["supported"]:
-        assert "POL-001" in result["sources"]
-    else:
-        assert result == REFUSAL
+    assert_meal_limit_answer(live_answer("valid_policy"))
+
+
+@live_bedrock
+def test_live_nova_lite_unsupported_smoke():
+    assert live_answer("unsupported") == REFUSAL
