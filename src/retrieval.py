@@ -3,21 +3,27 @@
 Both functions return dicts with exactly ``id``, ``chunk_id``, ``category``
 and ``content`` (all ``str``). Provider and store failures raise
 RetrievalError; they are never turned into an empty result. A store that was
-never ingested also raises, so the graph escalates instead of answering
-"I do not know".
+never ingested, or whose last sync did not finish, also raises, so the graph
+escalates instead of answering "I do not know" or citing stale policies.
 """
 
 from collections.abc import Mapping
 from pathlib import Path
 
+from chromadb.base_types import InclusionExclusionOperator, LiteralValue
 from langchain_core.embeddings import Embeddings
 
 from src.ingest import (
     CATEGORIES,
     POLICY_ID_PATTERN,
-    StoreNotFoundError,
+    StoreUnavailableError,
     get_embeddings,
     open_store,
+)
+
+INVALID_CHUNK_GUIDANCE = (
+    "The policy store returned an invalid chunk. "
+    "Delete the store and run `python -m src.ingest` to rebuild it."
 )
 
 
@@ -25,25 +31,27 @@ class RetrievalError(RuntimeError):
     """Embedding or vector-store failure during retrieval; the cause is chained."""
 
 
-def _missing_store(exc: StoreNotFoundError) -> RetrievalError:
-    return RetrievalError(f"{exc} Run `python -m src.ingest` first.")
-
-
 def _to_document(chunk_id: object, text: object, metadata: object) -> dict[str, str]:
     meta = metadata if isinstance(metadata, Mapping) else {}
-    document = {
-        "id": meta.get("policy_id"),
+    policy_id = meta.get("policy_id")
+    category = meta.get("category")
+    if (
+        not isinstance(policy_id, str)
+        or not POLICY_ID_PATTERN.fullmatch(policy_id)
+        or not isinstance(chunk_id, str)
+        or not chunk_id.strip()
+        or not isinstance(category, str)
+        or category not in CATEGORIES
+        or not isinstance(text, str)
+        or not text.strip()
+    ):
+        raise RetrievalError(INVALID_CHUNK_GUIDANCE)
+    return {
+        "id": policy_id,
         "chunk_id": chunk_id,
-        "category": meta.get("category"),
+        "category": category,
         "content": text,
     }
-    if (
-        not all(isinstance(value, str) and value.strip() for value in document.values())
-        or not POLICY_ID_PATTERN.fullmatch(document["id"])
-        or document["category"] not in CATEGORIES
-    ):
-        raise RetrievalError(f"Stored chunk {chunk_id!r} has invalid fields.")
-    return document
 
 
 def retrieve_documents(
@@ -70,13 +78,13 @@ def retrieve_documents(
     try:
         embedder = embeddings if embeddings is not None else get_embeddings()
         with open_store(persist_dir, collection_name, embedder, create=False) as store:
-            if not store.get(limit=1, include=[])["ids"]:
-                return []
             results = store.similarity_search(query, k=k, filter=search_filter)
-    except StoreNotFoundError as exc:
-        raise _missing_store(exc) from exc
+    except StoreUnavailableError as exc:
+        raise RetrievalError(exc.guidance) from exc
     except Exception as exc:
-        raise RetrievalError(f"Policy retrieval failed: {exc}") from exc
+        raise RetrievalError(
+            f"Policy retrieval failed ({type(exc).__name__})."
+        ) from exc
     return [_to_document(doc.id, doc.page_content, doc.metadata) for doc in results]
 
 
@@ -96,16 +104,19 @@ def get_policy_documents(
     requested = list(dict.fromkeys(ids))
     if not requested:
         return []
+    in_requested: dict[InclusionExclusionOperator, list[LiteralValue]] = {
+        "$in": list(requested)
+    }
     try:
         with open_store(persist_dir, collection_name, None, create=False) as store:
             found = store.get(
-                where={"policy_id": {"$in": requested}},
+                where={"policy_id": in_requested},
                 include=["documents", "metadatas"],
             )
-    except StoreNotFoundError as exc:
-        raise _missing_store(exc) from exc
+    except StoreUnavailableError as exc:
+        raise RetrievalError(exc.guidance) from exc
     except Exception as exc:
-        raise RetrievalError(f"Policy lookup failed: {exc}") from exc
+        raise RetrievalError(f"Policy lookup failed ({type(exc).__name__}).") from exc
     ranked = []
     for chunk_id, text, metadata in zip(
         found["ids"], found["documents"], found["metadatas"], strict=True
@@ -113,7 +124,7 @@ def get_policy_documents(
         document = _to_document(chunk_id, text, metadata)
         chunk_index = metadata.get("chunk_index")
         if document["id"] not in requested or type(chunk_index) is not int:
-            raise RetrievalError(f"Store returned unexpected chunk {chunk_id!r}.")
+            raise RetrievalError(INVALID_CHUNK_GUIDANCE)
         ranked.append((requested.index(document["id"]), chunk_index, document))
     ranked.sort(key=lambda row: row[:2])
     return [document for _, _, document in ranked]

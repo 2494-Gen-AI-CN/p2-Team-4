@@ -8,7 +8,7 @@
 
 ```bash
 py -3.12 -m venv .venv && source .venv/Scripts/activate   # Windows Git Bash
-pip install -r requirements.txt pytest ruff
+pip install -r requirements.txt pytest ruff mypy==1.19.1
 export AWS_PROFILE=rag-course AWS_REGION=us-east-1 PYTHONUTF8=1
 ```
 
@@ -29,7 +29,8 @@ python -m src.ingest --data PATH --store PATH --collection NAME
 - A data path under `tests/fixtures/` is refused (exit code 2) unless `--allow-fixtures` is passed.
   Fixtures never belong in the real collection.
 - Invalid corpus or Bedrock/Chroma failures print `error: ...` and exit with code 1.
-- `runtime/` is never committed.
+- `runtime/` is never committed. `.gitignore` covers it, along with `.chroma/` and `chroma_db/`.
+  The file is identical to EXP-05's, so the two branches merge cleanly.
 
 ### Idempotency rules
 
@@ -43,6 +44,36 @@ python -m src.ingest --data PATH --store PATH --collection NAME
   **updated**: it is re-embedded and upserted. Stored chunks no longer produced by the
   corpus are **deleted**.
 - An empty corpus is rejected rather than wiping the store.
+
+### Embedding fingerprint
+
+- The collection stores the embedder's identity: class, `model_id`, `dimensions`, `normalize`
+  and `model_kwargs`. The AWS profile and region are left out, so switching accounts does not
+  force a rebuild.
+- `ingest` and `retrieve_documents` compare it before any embedding call, write or query. A
+  mismatch is rejected, even when both embedders produce vectors of the same size.
+- A store that has chunks but no fingerprint (written before this check existed) is rejected
+  too, because the origin of its vectors is unknown.
+- `get_policy_documents` uses no embedder, so it does not check the fingerprint.
+- An embedder other than `BedrockEmbeddings` must expose `model_id`. Otherwise two models of
+  the same class look the same.
+- **To rebuild:** delete the store directory (`runtime/chroma` by default) and run
+  `python -m src.ingest`.
+
+### Sync state
+
+`ingest` works in this order:
+
+1. Check the store, then compare it with the corpus.
+2. Embed the new and changed chunks. If Bedrock throttles here, an existing store is untouched
+   and still readable.
+3. Mark the collection `syncing`, upsert, delete the stale chunks, then mark it `ready`.
+
+- Both retrieval functions raise `RetrievalError` unless the state is `ready`. The state is
+  saved with the collection, so this holds after a restart.
+- After a failed sync or a failed first ingest, run `python -m src.ingest` again to repair it.
+- Don't ingest while the app is serving. There is no lock, so a request that opened the store
+  just before a sync began could read a partial update.
 
 ## Retrieval API
 
@@ -60,16 +91,24 @@ get_policy_documents(["POL-003", "POL-006"])                  # exact IDs, no em
 - `get_policy_documents` returns every chunk of each requested ID, ordered by the order of
   `ids` and then by `chunk_index`. Unknown IDs are absent, and it never returns an ID that
   wasn't requested.
-- A blank query, or a collection that exists but is empty, returns `[]`.
+- A blank query, an empty ID list, or a query, category filter or ID with no match returns
+  `[]`. A blank query and an empty ID list return without opening the store.
 - An invalid `k` (must be a positive int) or `category` (must be one of the six) raises
   `ValueError`.
 - Embedding or store failures raise `RetrievalError` with the cause chained. They are never
   turned into `[]`.
-- A store or collection that was never ingested also raises `RetrievalError` ("run
-  `python -m src.ingest` first"). The graph then escalates instead of answering "I do not
+- A store or collection that was never ingested, or is incomplete, also raises
+  `RetrievalError` with instructions to run `python -m src.ingest`. The graph then escalates instead of answering "I do not
   know" to every question. Retrieval never creates the store on disk.
 - Ingestion failures raise `IngestionError`. A corpus that breaks the schema raises
   `CorpusValidationError`, a `ValueError`.
+- `IngestionError`, `RetrievalError` and the CLI never show backend text. The message is fixed
+  and names only the exception class, such as `Policy ingestion failed (ClientError).`, or it
+  is our own guidance (run ingest, rebuild the store). The original exception is available as
+  `__cause__`.
+- `langchain_aws` logs the raw provider error. `src/ingest.py` stops Python from printing that
+  log to stderr by default. An application that configures logging still receives it, so treat
+  those logs as sensitive.
 - Every public function accepts keyword-only overrides (`persist_dir`, `collection_name`,
   `embeddings`; `data_path` for `ingest`). Tests use these to point at `tmp_path` and a fake
   embedder.
@@ -85,11 +124,12 @@ get_policy_documents(["POL-003", "POL-006"])                  # exact IDs, no em
 
 ### Why cosine
 
-- The collection is created with `hnsw:space=cosine`. Cosine compares only the direction of
+- The collection is created with the HNSW space set to `cosine`. Cosine compares only the direction of
   the embeddings, which is how Titan text embeddings are meant to be compared, and it ignores
   vector length. Results therefore don't depend on whether Titan normalizes its output.
 - Chroma's default is L2. A store created with another distance space is rejected so it can
-  be rebuilt.
+  be rebuilt. The check reads `collection.configuration`, because updating the sync state
+  replaces the collection metadata.
 
 ### Category filter
 
@@ -105,7 +145,10 @@ get_policy_documents(["POL-003", "POL-006"])                  # exact IDs, no em
 
 ```bash
 python -m pytest tests/test_retrieval.py -q
+python -m mypy --strict src
 ```
+
+mypy reports one remaining error: `botocore` ships no type stubs (`import-untyped`).
 
 The offline tests use a deterministic keyword-hashing fake embedder and need no AWS
 credentials. They cover:
@@ -116,9 +159,13 @@ credentials. They cover:
 - category filters
 - exact-ID lookup
 - empty and missing stores
+- embedder mismatch with the same dimensions, and stores without a fingerprint
+- upsert, delete and final-state failures, then reopening and repairing the store
+- a failed first ingest, and a throttle that leaves the old store readable
+- malformed stored fields
 - argument validation
 - invalid corpora
-- surfaced provider/store errors
+- surfaced provider/store errors, with a sensitive marker kept out of messages and stderr
 - the CLI fixture guard
 
 `test_meal_maximum_retrieves_pol_001_first` is a **plumbing test against the fake
@@ -139,7 +186,8 @@ the returned chunk IDs.
 
 **Attempt 1 (2026-12-19), FAILED: Bedrock throttling (account quota is 0), no retrieval result.**
 
-The first `InvokeModel` call to Titan v2 was rejected:
+The first `InvokeModel` call to Titan v2 was rejected. This output predates the fixed error
+messages; the same failure now prints only the exception class.
 
 ```
 src.ingest.IngestionError: Policy ingestion failed: An error occurred
