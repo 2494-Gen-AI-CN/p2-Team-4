@@ -57,8 +57,8 @@ class BedrockReviewer:
             profile, region = os.getenv("AWS_PROFILE"), os.getenv("AWS_REGION")
             if not profile or not region:
                 raise RuntimeError("Reviewer configuration unavailable")
-            import boto3  # type: ignore[import-untyped]
-            from botocore.config import Config  # type: ignore[import-untyped]
+            import boto3
+            from botocore.config import Config
 
             self._client = boto3.Session(
                 profile_name=profile, region_name=region
@@ -312,7 +312,7 @@ def review_draft(
         claim_amounts = re.findall(
             r"\b(?:EXP[0-9]{3}(?:['’]s)?(?:\s+(?:amount|cost|total))?|"
             r"(?:the|this|that|its)\s+(?:claim\s+)?(?:amount|cost|total))"
-            r"\s*(?:(?:is|was|of)\s*|[:(]\s*)?"
+            r"\s*(?:(?:is|was|of|for)\s*|[:(]\s*)?"
             r"(?:CAD\s*\$?\s*|\$\s*)(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
             draft,
             re.I,
