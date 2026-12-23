@@ -309,6 +309,14 @@ def test_bedrock_schema_and_prompt_offline():
     assert client.kwargs["toolConfig"]["toolChoice"] == {
         "tool": {"name": "review_draft"}
     }
+    revised = state()
+    revised["attempts"] = 2
+    revised["review_feedback"] = "Replace the old amount of CAD 999."
+    assert review_draft(revised, reviewer=BedrockReviewer(client))["decision"] == "pass"
+    sent = json.loads(client.kwargs["messages"][0]["content"][0]["text"])
+    assert sent["draft"] == revised["draft"]
+    assert sent["feedback"] == ""
+    assert "CAD 999" in revised["review_feedback"]
 
 
 @pytest.mark.parametrize(
