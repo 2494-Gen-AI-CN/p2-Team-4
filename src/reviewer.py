@@ -71,6 +71,10 @@ class BedrockReviewer:
                 ),
             )
         schema = ReviewOutput.model_json_schema()
+        # The worker already received the previous correction. Review the new
+        # draft independently so a quoted error cannot be mistaken for its text.
+        if payload.get("feedback"):
+            payload = {**payload, "feedback": ""}
         response = self._client.converse(
             modelId="amazon.nova-lite-v1:0",
             system=[{"text": REVIEWER_SYSTEM_PROMPT}],
