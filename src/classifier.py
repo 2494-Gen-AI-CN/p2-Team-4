@@ -132,8 +132,8 @@ class BedrockClassifier:
             profile, region = os.getenv("AWS_PROFILE"), os.getenv("AWS_REGION")
             if not profile or not region:
                 raise RuntimeError("AWS_PROFILE and AWS_REGION must be configured")
-            import boto3  # type: ignore[import-untyped]
-            from botocore.config import Config  # type: ignore[import-untyped]
+            import boto3
+            from botocore.config import Config
 
             session = boto3.Session(profile_name=profile, region_name=region)
             self._client = session.client(
