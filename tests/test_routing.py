@@ -103,7 +103,7 @@ class Harness:
         self.record("reviewer", state)
         return self.reviews[min(self.count("reviewer") - 1, len(self.reviews) - 1)]
 
-    def submit(self, claim_id, action_id, approved=False):
+    def submit(self, claim_id, action_id, approved=False, *, approved_claim):
         self.record("submit", claim_id, action_id, approved)
         raise AssertionError("EXP-06 must never invoke the writer")
 
@@ -1008,3 +1008,16 @@ def test_fixed_refusal_cannot_be_presented_as_supported(route, message, outcome)
     result = h.run(message)
     assert result["outcome"] == outcome and result["sources"] == []
     assert h.count("reviewer") == h.count("approval") == h.count("submit") == 0
+
+
+@pytest.mark.parametrize(
+    "id_,wrong_category",
+    [("POL-001", "hotel"), ("POL-003", "approval"), ("POL-006", "general")],
+)
+def test_canonical_policy_category_mismatch_stops_before_model(id_, wrong_category):
+    h = Harness()
+    h.documents = [copy.deepcopy(POLICIES[id_])]
+    h.documents[0]["category"] = wrong_category
+    result = h.run("What are the expense rules?")
+    assert result["outcome"] == "escalated"
+    assert h.count("generate") == h.count("reviewer") == h.count("submit") == 0

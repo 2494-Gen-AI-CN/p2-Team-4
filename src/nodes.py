@@ -1,7 +1,7 @@
 """EXP-06 nodes and validated adapter boundaries; no teammate implementations.
 
-Approval is deliberately unavailable until EXP-08. No node in this module
-calls a submission tool. The registered action boundary always fails closed.
+Without an EXP-08 application session the action boundary fails closed.
+Only its one-use human authorization allows the simulated writer call.
 """
 
 from collections.abc import Callable
@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from src.classifier import ClassifierProtocol, classify_request
 from src.privacy import mask_pii
 from src.state import CaseState, ClaimFacts, PolicyDocument, valid_claim_id
+from src.approval import ApprovalSession
+from src.validation import POLICY_CATEGORIES, valid_claim_number
 
 OUT_OF_SCOPE = "I can only help with expense policies, claim lookups, and simulated reimbursements."
 UNSUPPORTED = "I do not know"
@@ -50,7 +52,12 @@ class AnswerGenerator(Protocol):
 
 class Submitter(Protocol):
     def __call__(
-        self, claim_id: str, action_id: str, approved: bool = False
+        self,
+        claim_id: str,
+        action_id: str,
+        approved: bool = False,
+        *,
+        approved_claim: ClaimFacts,
     ) -> object: ...
 
 
@@ -59,7 +66,7 @@ class WorkflowAdapters:
     """Injected team interfaces. Missing dependencies escalate when needed.
 
     approval is a readiness hook only: no return value can authorize EXP-06.
-    submit_claim is reserved for EXP-08 and is never called in this ticket.
+    submit_claim is called only with the EXP-08 one-use application grant.
     Adapters are trusted application code; returned values remain untrusted.
     """
 
@@ -99,14 +106,8 @@ class _Claim(_StrictModel):
     @field_validator("amount", "days_since_expense", mode="before")
     @classmethod
     def representable_number(cls, value: object) -> object:
-        if type(value) not in (int, float):
-            raise ValueError("Claim numeric fields must be int or float")
-        # Respect Python's numeric serialization limit without rounding an
-        # oversized integer through float or disabling the interpreter guard.
-        try:
-            str(value)
-        except ValueError:
-            raise ValueError("Claim number cannot be represented safely") from None
+        if not valid_claim_number(value):
+            raise ValueError("Claim number is invalid or cannot be checkpointed")
         return value
 
 
@@ -119,6 +120,12 @@ class _Answer(_StrictModel):
 class _Review(_StrictModel):
     decision: Literal["pass", "retry", "escalate", "reject"]
     feedback: str
+
+
+class _Submission(_StrictModel):
+    status: Literal["completed", "rejected", "escalated"]
+    action_id: str
+    message: str
 
 
 class BoundaryError(ValueError):
@@ -174,6 +181,9 @@ def _documents(raw: object) -> list[PolicyDocument]:
         doc = _validated(_Document, item, "Policy retrieval returned invalid evidence.")
         if not doc.content.strip() or not doc.chunk_id.strip():
             raise BoundaryError("Policy retrieval returned blank evidence.")
+        expected_category = POLICY_CATEGORIES.get(doc.id)
+        if expected_category is not None and doc.category != expected_category:
+            raise BoundaryError("Policy retrieval returned invalid policy metadata.")
         document = PolicyDocument(
             id=doc.id,
             chunk_id=mask_pii(doc.chunk_id),
@@ -239,10 +249,15 @@ def _enter(state: CaseState, name: str) -> CaseState:
 
 class WorkflowNodes:
     def __init__(
-        self, adapters: WorkflowAdapters, *, invalid_input: bool = False
+        self,
+        adapters: WorkflowAdapters,
+        *,
+        invalid_input: bool = False,
+        approval_session: ApprovalSession | None = None,
     ) -> None:
         self.adapters = adapters
         self.invalid_input = invalid_input
+        self.approval_session = approval_session
 
     def intake(self, state: CaseState) -> CaseState:
         if self.invalid_input:
@@ -475,8 +490,13 @@ class WorkflowNodes:
                 # evidence support flag as a control-flow signal.
                 return Command(update=state, goto="draft")
             elif review.decision == "escalate":
+                details = ""
+                if state["route"] == "reimbursement_request":
+                    details = f"{state['facts']['claim_id']}: CAD {state['facts']['amount']}. "
                 return Command(
-                    update=escalate(state, "The request requires manual review."),
+                    update=escalate(
+                        state, details + "The request requires manual review."
+                    ),
                     goto="audit",
                 )
             elif review.decision == "reject":
@@ -504,6 +524,18 @@ class WorkflowNodes:
             or not valid_claim_id(state["facts"].get("claim_id"))
         ):
             return escalate(state, "A reviewed, verified reimbursement is required.")
+        if self.approval_session is not None:
+            from src.reviewer import check_reimbursement
+
+            violation = check_reimbursement(state)
+            if violation is not None:
+                if violation["decision"] == "reject":
+                    state.update(
+                        {"outcome": "rejected", "draft": violation["feedback"]}
+                    )
+                    return state
+                return escalate(state, violation["feedback"])
+            return self.approval_session.prepare(state)
         # Proposal is advisory in this node only. It is removed at escalation;
         # no action ID, authorization token, interrupt, or resumable pause exists.
         state["proposal"] = {
@@ -525,17 +557,100 @@ class WorkflowNodes:
         return escalate(state, APPROVAL_UNAVAILABLE)
 
     def action(self, state: CaseState) -> CaseState:
-        """Disabled EXP-08 extension point: forged/stale state never invokes a writer."""
-        return escalate(_enter(state, "action"), APPROVAL_UNAVAILABLE)
+        state = _enter(state, "action")
+        if self.approval_session is None or not self.approval_session.consume(state):
+            return escalate(
+                state,
+                "A matching one-use human authorization is required; no submission was requested.",
+            )
+        try:
+            # Only the authoritative lookup adapter may refresh these facts.
+            # The writer also compares the approved snapshot at its persistence
+            # boundary; never reconstruct it from this fresh lookup or the UI.
+            raw_claim = _call(
+                self.adapters.lookup_claim,
+                "The approved claim could not be revalidated; no submission was requested.",
+                state["facts"]["claim_id"],
+            )
+            current_claim = _validated(
+                _Claim,
+                raw_claim,
+                "The approved claim is missing or invalid; no submission was requested.",
+            )
+            if current_claim.model_dump() != state["facts"]:
+                raise BoundaryError(
+                    "The claim changed after review; start a new request and approval. No submission was requested."
+                )
+            raw = _call(
+                self.adapters.submit_claim,
+                "The simulated writer failed; manual reconciliation is required.",
+                state["facts"]["claim_id"],
+                state["action_id"],
+                approved=True,
+                approved_claim=deepcopy(state["facts"]),
+            )
+            result = _validated(
+                _Submission,
+                raw,
+                "The simulated writer returned an invalid acknowledgment; manual reconciliation is required.",
+            )
+            if result.action_id != state["action_id"]:
+                raise BoundaryError(
+                    "The writer acknowledgment did not match the approved action."
+                )
+            if result.status == "completed":
+                state.update(
+                    {
+                        "outcome": "completed",
+                        "draft": "Simulated reimbursement submission recorded. No payment was made.",
+                    }
+                )
+            elif result.status == "rejected":
+                state.update(
+                    {
+                        "outcome": "rejected",
+                        "draft": "The simulated submission was rejected; no additional submission will be requested.",
+                    }
+                )
+            else:
+                return escalate(
+                    state, "The simulated submission needs manual reconciliation."
+                )
+        except BoundaryError as error:
+            return escalate(state, str(error))
+        return state
+
+    def audit_pending(self, state: CaseState) -> CaseState:
+        state = _enter(state, "audit_pending")
+        state["messages"].append({"role": "assistant", "content": state["draft"]})
+        try:
+            result = _call(
+                self.adapters.write_log,
+                "Pending approval could not be audited; no submission was requested.",
+                sanitized_state(state),
+            )
+            if result is not None:
+                raise BoundaryError(
+                    "Pending audit acknowledgment was invalid; no submission was requested."
+                )
+        except BoundaryError as error:
+            return escalate(state, str(error))
+        return state
 
     def audit(self, state: CaseState) -> CaseState:
         thread_id = state["thread_id"]
+        submitted = (
+            state["route"] == "reimbursement_request"
+            and state["outcome"] == "completed"
+        )
         state = sanitized_state(_enter(state, "audit"))
         if state["outcome"] not in ("answered", "completed", "rejected", "escalated"):
             state = escalate(
                 state, "The workflow did not reach a valid terminal state."
             )
         state["messages"].append({"role": "assistant", "content": state["draft"]})
+        state["action_id"] = None
+        state["proposal"] = None
         try:
             result = _call(
                 self.adapters.write_log,
@@ -547,7 +662,15 @@ class WorkflowNodes:
                     "Audit logging returned an invalid acknowledgment; manual review is required."
                 )
         except BoundaryError as error:
-            state = escalate(state, str(error))
+            state = escalate(
+                state,
+                str(error)
+                + (
+                    " A simulated submission may already exist; do not retry automatically."
+                    if submitted
+                    else ""
+                ),
+            )
             state["messages"][-1] = {"role": "assistant", "content": state["draft"]}
         # Mask only the boundary snapshot's ID. Internal identity must stay
         # exact, or two threads could collapse to the same redaction token.

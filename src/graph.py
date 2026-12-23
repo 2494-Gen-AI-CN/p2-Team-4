@@ -2,12 +2,15 @@
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Literal, TypedDict, cast
+from importlib import import_module
+from typing import Any, Literal, TypedDict, cast
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.checkpoint.memory import InMemorySaver
 
+from src.approval import ApprovalSession, WorkflowRuntime
 from src.nodes import WorkflowAdapters as WorkflowAdapters, WorkflowNodes
 from src.state import (
     ALLOWED_ROUTES,
@@ -28,6 +31,18 @@ class WorkflowResult(TypedDict):
     trace: list[str]
     action_id: str | None
     proposal: Proposal | None
+
+
+def build_adapters(**options: Any) -> WorkflowAdapters:
+    """Lazy handoff to EXP-29's configured team factory; no silent mock fallback."""
+    module = import_module("src.runtime")
+    factory = getattr(module, "build_adapters", None)
+    if not callable(factory):
+        raise RuntimeError("The runtime adapter factory is unavailable.")
+    adapters: object = factory(**options)
+    if not isinstance(adapters, WorkflowAdapters):
+        raise TypeError("The runtime adapter factory returned invalid configuration.")
+    return adapters
 
 
 @dataclass
@@ -85,14 +100,26 @@ def _after_draft(state: CaseState) -> Literal["audit", "review"]:
 
 
 def build_workflow(
-    adapters: WorkflowAdapters | None = None, *, invalid_input: bool = False
+    adapters: WorkflowAdapters | None = None,
+    *,
+    invalid_input: bool = False,
+    approval_session: ApprovalSession | None = None,
+    checkpointer: InMemorySaver | None = None,
 ) -> CompiledStateGraph[CaseState, None, CaseState, CaseState]:
     """Compile actual nodes and explicit conditional destinations.
 
-    action has no inbound edge until EXP-08 installs genuine approval. It is
-    also fail-closed if invoked directly. No interrupt/resume is claimed here.
+    Session mode installs genuine checkpointed human approval. Without a
+    session the legacy workflow fails closed before any submission.
     """
-    nodes = WorkflowNodes(adapters or WorkflowAdapters(), invalid_input=invalid_input)
+    if (approval_session is None) != (checkpointer is None):
+        raise ValueError(
+            "Approval requires both an application session and checkpointer"
+        )
+    nodes = WorkflowNodes(
+        adapters or WorkflowAdapters(),
+        invalid_input=invalid_input,
+        approval_session=approval_session,
+    )
     builder: StateGraph[CaseState, None, CaseState, CaseState] = StateGraph(
         CaseState, input_schema=CaseState, output_schema=CaseState
     )
@@ -120,10 +147,30 @@ def build_workflow(
     builder.add_conditional_edges("retrieval", _after_evidence, ["audit", "draft"])
     builder.add_conditional_edges("draft", _after_draft, ["audit", "review"])
     builder.add_edge("refusal", "audit")
-    builder.add_edge("approval", "audit")
+    if approval_session is None:
+        builder.add_edge("approval", "audit")
+    else:
+        builder.add_node("audit_pending", nodes.audit_pending)
+        builder.add_node(
+            "await_approval", approval_session.wait, destinations=("action", "audit")
+        )
+        builder.add_conditional_edges(
+            "approval",
+            lambda state: "audit_pending"
+            if state["outcome"] == "awaiting_approval"
+            else "audit",
+            ["audit_pending", "audit"],
+        )
+        builder.add_conditional_edges(
+            "audit_pending",
+            lambda state: "await_approval"
+            if state["outcome"] == "awaiting_approval"
+            else END,
+            ["await_approval", END],
+        )
     builder.add_edge("action", "audit")
     builder.add_edge("audit", END)
-    return builder.compile(name="expenseguard_exp06")
+    return builder.compile(name="expenseguard", checkpointer=checkpointer)
 
 
 def run_workflow(
@@ -133,6 +180,7 @@ def run_workflow(
     adapters: WorkflowAdapters | None = None,
     memory: ThreadMemory | None = None,
     previous_state: CaseState | None = None,
+    runtime: WorkflowRuntime | None = None,
 ) -> WorkflowResult:
     """Execute one request with optional caller-owned sequential thread context.
 
@@ -140,6 +188,12 @@ def run_workflow(
     Invalid caller input still produces a full result and attempts sanitized audit.
     previous_state supports checkpoint handoff, but all action fields reset.
     """
+    if runtime is not None:
+        if adapters is not None or memory is not None or previous_state is not None:
+            raise ValueError(
+                "The runtime owns adapters and context; do not supply both"
+            )
+        return runtime.run(message, thread_id)
     invalid = (
         not isinstance(message, str)
         or not message.strip()
@@ -177,6 +231,10 @@ def run_workflow(
     )
     if memory is not None and not invalid:
         memory.remember(final)
+    return _public_result(final)
+
+
+def _public_result(final: CaseState) -> WorkflowResult:
     outcome = final["outcome"]
     if outcome is None:
         raise RuntimeError("Workflow ended without a terminal outcome")
@@ -190,3 +248,18 @@ def run_workflow(
         action_id=final["action_id"],
         proposal=deepcopy(final["proposal"]),
     )
+
+
+def resume_workflow(
+    decision: str,
+    thread_id: str,
+    action_id: str,
+    *,
+    runtime: WorkflowRuntime | None = None,
+) -> WorkflowResult:
+    """Resume only an application-owned runtime; missing runtime fails closed."""
+    if runtime is None:
+        return WorkflowRuntime._failure(
+            "A checkpointed workflow runtime is required to resume approval."
+        )
+    return runtime.resume(decision, thread_id, action_id)

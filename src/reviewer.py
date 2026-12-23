@@ -192,6 +192,33 @@ def _evidence_ids(documents: object) -> set[str] | None:
     return ids
 
 
+def check_reimbursement(state: CaseState) -> ReviewResult | None:
+    """Revalidate eligibility independently of a model or injected reviewer."""
+    error = _claim_error(state.get("facts"), state.get("claim_id"))
+    if error:
+        return _result("escalate", error)
+    ids = _evidence_ids(state.get("documents"))
+    if ids is None:
+        return _result("escalate", "The supplied evidence is invalid or conflicting.")
+    facts = state["facts"]
+    category, amount = facts["category"], facts["amount"]
+    if category == "alcohol":
+        return _result("reject", "Alcohol claims are prohibited.")
+    if not facts["receipt_present"] or facts["days_since_expense"] > 30:
+        return _result(
+            "escalate",
+            "Every claim requires a receipt and submission within 30 days.",
+        )
+    if (category == "meal" and amount > 40) or (category == "hotel" and amount > 200):
+        return _result("escalate", "The claim exceeds its inclusive category limit.")
+    required = {"POL-003", "POL-004", "POL-006"}
+    if category in ("meal", "hotel"):
+        required |= {"POL-001" if category == "meal" else "POL-002", "POL-007"}
+    if not required <= ids:
+        return _result("escalate", "Mandatory policy evidence is missing.")
+    return None
+
+
 def review_draft(
     state: CaseState, *, reviewer: ReviewerProtocol | None = None
 ) -> ReviewResult:
@@ -246,25 +273,9 @@ def review_draft(
             return _result("escalate", error)
     facts = state["facts"]
     if route == "reimbursement_request":
-        category, amount = facts["category"], facts["amount"]
-        if category == "alcohol":
-            return _result("reject", "Alcohol claims are prohibited.")
-        if not facts["receipt_present"] or facts["days_since_expense"] > 30:
-            return _result(
-                "escalate",
-                "Every claim requires a receipt and submission within 30 days.",
-            )
-        if (category == "meal" and amount > 40) or (
-            category == "hotel" and amount > 200
-        ):
-            return _result(
-                "escalate", "The claim exceeds its inclusive category limit."
-            )
-        required = {"POL-003", "POL-004", "POL-006"}
-        if category in ("meal", "hotel"):
-            required |= {"POL-001" if category == "meal" else "POL-002", "POL-007"}
-        if not required <= ids:
-            return _result("escalate", "Mandatory policy evidence is missing.")
+        violation = check_reimbursement(state)
+        if violation is not None:
+            return violation
     if draft.strip() == "I do not know" or not state["supported"]:
         if route == "policy_question" and draft == "I do not know" and not sources:
             return _result("pass", "The fixed unsupported-policy refusal is preserved.")
