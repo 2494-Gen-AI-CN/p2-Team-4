@@ -854,8 +854,9 @@ def test_cli_cannot_start_a_real_run_without_its_modules_or_aws_settings(
 ) -> None:
     out = tmp_path / "result.json"
     assert main([command, "--k", "3", "--out", str(out)]) == 1
-    integrated = (REPO_ROOT / "src" / "runtime.py").exists()
-    expected = "AWS_PROFILE and AWS_REGION" if integrated else "not on this branch"
+    needs = {"components": ("ingest.py", "rag.py"), "scenarios": ("runtime.py",)}
+    ready = all((REPO_ROOT / "src" / name).exists() for name in needs[command])
+    expected = "AWS_PROFILE and AWS_REGION" if ready else "not on this branch"
     assert expected in capsys.readouterr().err
     assert not out.exists()
 
