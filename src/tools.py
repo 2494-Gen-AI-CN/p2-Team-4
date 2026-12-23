@@ -61,6 +61,9 @@ def lookup_claim(claim_id, *, claims_path=None):
                 category = row["category"]
                 amount = _parse_amount(row["amount"])
                 receipt = row["receipt_present"].strip().lower()
+                # int() accepts Python numeric separators such as "1_0".
+                if "_" in row["days_since_expense"]:
+                    raise ValueError("Invalid expense age")
                 days = int(row["days_since_expense"])
                 if (
                     not re.fullmatch(r"EXP[0-9]{3}", record_id)
@@ -78,7 +81,9 @@ def lookup_claim(claim_id, *, claims_path=None):
                     "days_since_expense": days,
                 }
             except (ValueError, TypeError, KeyError) as exc:
-                raise ToolDataError(f"Invalid claim data at CSV line {reader.line_num}.") from exc
+                raise ToolDataError(
+                    f"Invalid claim data at CSV line {reader.line_num}."
+                ) from exc
     if not isinstance(claim_id, str):
         return None
     return claims.get(claim_id)
@@ -99,10 +104,12 @@ def _read_submissions(path):
                     for key in ("claim_id", "action_id", "status", "timestamp")
                 ):
                     raise ValueError("Invalid submission")
-                if (row["status"] != "completed"
+                if (
+                    row["status"] != "completed"
                     or not re.fullmatch(r"EXP[0-9]{3}", row["claim_id"])
                     or row["action_id"] in action_ids
-                    or row["claim_id"] in claim_ids):
+                    or row["claim_id"] in claim_ids
+                ):
                     raise ValueError("Invalid or duplicate submission")
                 action_ids.add(row["action_id"])
                 claim_ids.add(row["claim_id"])
@@ -146,10 +153,16 @@ def _valid_snapshot(snapshot):
 
 
 def submit_claim(
-    claim_id, action_id, approved=False, *, approved_claim=None,
-    claims_path=None, submissions_path=None,
+    claim_id,
+    action_id,
+    approved=False,
+    *,
+    approved_claim=None,
+    claims_path=None,
+    submissions_path=None,
 ):
     """Require the graph's approved facts for each new simulated submission."""
+
     def result(status, message):
         return {"status": status, "action_id": action_id, "message": message}
 
@@ -159,7 +172,9 @@ def submit_claim(
         return result("escalated", "Invalid action ID. Nothing submitted.")
     path = Path(submissions_path) if submissions_path is not None else SUBMISSIONS_PATH
     success_message = "Simulated reimbursement submission saved. No real payment made."
-    changed_message = "Claim missing or changed. Review the claim and obtain new approval."
+    changed_message = (
+        "Claim missing or changed. Review the claim and obtain new approval."
+    )
     # Copy before waiting for another writer. All five facts are scalar values.
     snapshot = approved_claim.copy() if isinstance(approved_claim, dict) else {}
     with CLAIM_WRITE_LOCK:
@@ -167,7 +182,9 @@ def submit_claim(
         for row in rows:
             if row["action_id"] == action_id:
                 if row["claim_id"] != claim_id:
-                    return result("rejected", "Action ID already belongs to another claim.")
+                    return result(
+                        "rejected", "Action ID already belongs to another claim."
+                    )
                 return result("completed", success_message)
         if any(row["claim_id"] == claim_id for row in rows):
             return result("rejected", "Claim already submitted. No duplicate created.")
@@ -177,12 +194,16 @@ def submit_claim(
         if lookup_claim(claim_id, claims_path=claims_path) != snapshot:
             return result("escalated", changed_message)
 
-        rows.append({
-            "claim_id": claim_id,
-            "action_id": action_id,
-            "status": "completed",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
-        if not _save_submissions(path, rows, claims_path=claims_path, approved_claim=snapshot):
+        rows.append(
+            {
+                "claim_id": claim_id,
+                "action_id": action_id,
+                "status": "completed",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        if not _save_submissions(
+            path, rows, claims_path=claims_path, approved_claim=snapshot
+        ):
             return result("escalated", changed_message)
         return result("completed", success_message)

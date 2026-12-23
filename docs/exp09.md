@@ -47,34 +47,11 @@ with TemporaryDirectory() as folder:
     assert saved["status"] == "completed"
 ```
 
-## Person 2 integration with EXP-08
+## Graph integration
 
-1. In `src/approval.py`, retain the full validated `state["facts"]` from the checkpoint prepared before the pause. The public proposal contains only a claim ID, amount and description. Keep the full snapshot in trusted graph state. In `ApprovalSession._allow` and `consume`, bind the one-use grant to the thread, request, action and a copy of **all five** facts. For example, store `(request_id, action_id, deepcopy(state["facts"]))` per thread and compare it with the corresponding tuple on consumption. Update the grant type to `dict[str, tuple[str, str, ClaimFacts]]` and import `ClaimFacts` from `src.state`. Preserve the existing proposal, decision, support and one-use checks.
-2. Add the keyword-only argument to `Submitter.__call__` in `src/nodes.py` and to the writer adapters and test doubles such as `Demo.write` in `tests/test_approval.py`. The graph already imports `ClaimFacts` and `_call` copies keyword arguments.
+EXP-08 on main now binds the one-use approval to the thread, request, action and all five validated facts. On approval, `WorkflowNodes.action` rechecks the authoritative claim and forwards a copy of the approved checkpoint facts as `approved_claim`. The public proposal alone is insufficient. A change during the pause stops the request before the writer. The writer checks the snapshot again under its lock to catch changes after graph validation.
 
-```python
-class Submitter(Protocol):
-    def __call__(
-        self, claim_id: str, action_id: str, approved: bool = False,
-        *, approved_claim: ClaimFacts,
-    ) -> object: ...
-```
-
-3. In `WorkflowNodes.action`, immediately after successful grant consumption, pass the verified checkpoint facts through the existing adapter. Keep the acknowledgment and action ID checks. Never reconstruct the approved snapshot by looking up the current CSV on resume.
-
-```python
-raw = _call(
-    self.adapters.submit_claim,
-    "The simulated writer failed; manual reconciliation is required.",
-    state["facts"]["claim_id"],
-    state["action_id"],
-    approved=True,
-    approved_claim=state["facts"],
-)
-```
-
-4. Treat `escalated` as a stop. For changed facts, reload the claim, recheck eligibility and prepare a fresh proposal with a new action ID and a new human decision. Never retry a write automatically. For an uncertain I/O outcome, reconcile the original action before attempting another submission.
-5. Run the offline graph with the real writer and isolated paths. Check zero rows before approval, one after approval, zero new rows for a changed claim, wrong thread, stale token or rejection, and no extra row on replay. Confirm that altered category, receipt and age also invalidate a grant. The published three-argument graph call will escalate on new writes until wired.
+If facts change, start a fresh review and obtain new approval. For uncertain storage outcomes, reconcile the original action before attempting any further submission. Never automatically retry an uncertain write.
 
 ## Concurrency and limits
 
@@ -82,7 +59,7 @@ raw = _call(
 
 Keep the CSV read-only during a run. Any in-process CSV writer must use `with CLAIM_WRITE_LOCK:` from the same `src.tools` module around its entire update. Release the lock before calling `submit_claim` because the lock is non-reentrant. The second lookup catches changes visible before the final read. External editors and other processes can still change the CSV between that read and replacement. The lock does not coordinate separate processes, and a snapshot cannot detect a change that was subsequently reverted.
 
-For EXP-11, use a separate shared audit lock covering the audit read, request-ID and transition checks, update and atomic replacement. Keep synchronization barriers outside the protected operation in concurrent tests.
+EXP-11 uses a separate lock for audit updates. The two files do not form a single transaction.
 
 ## Regression tests
 
@@ -90,4 +67,4 @@ For EXP-11, use a separate shared audit lock covering the audit read, request-ID
 python -m unittest discover -s tests -p "test_tools.py" -v
 ```
 
-Tests use temporary directories and inspect persisted JSONL rows. The original submission helper now captures typed facts before the calls to model checkpointed approval. Its original assertions still apply. The suite covers amount validation, missing and stale approvals, changes during staging, replay, replacement failure and synchronized two-thread submissions. These are independent tool tests. Graph integration depends on the EXP-08 changes above.
+Tests use temporary directories and inspect persisted JSONL rows. The original submission helper now captures typed facts before the calls to model checkpointed approval. Its original assertions still apply. The suite covers amount validation, missing and stale approvals, changes during staging, replay, replacement failure and synchronized two-thread submissions. The 28 tool tests passed, including rejection of malformed ages containing numeric separators. The separate EXP-12 integration suite verifies both changed-fact checks with the actual graph and temporary files.
