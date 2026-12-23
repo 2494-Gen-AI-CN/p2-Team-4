@@ -6,8 +6,8 @@ tools, audit, graph and the UI's response check. Fake: only the four model calls
 behind the real Bedrock adapters, so their request building runs too. This shows
 that the parts connect. It says nothing about model quality.
 
-Tests that approve a claim need the graph to pass ``approved_claim``. They must
-fail until it does. Do not supply it here.
+Tests that approve a claim rely on the graph to pass ``approved_claim``. Do not
+supply it here, or they would no longer show that the graph sends it.
 """
 
 import hashlib
@@ -249,7 +249,7 @@ def test_follow_up_works_only_on_the_same_thread(app):
 
 
 def test_approval_writes_one_row_and_repeating_it_adds_none(app):
-    """Needs the graph to pass approved_claim (EXP-08)."""
+    """The writer accepts only the approved_claim that the graph sends (EXP-08)."""
     action_id = app.pause("EXP001")["action_id"]
 
     assert app.resume("approve", action_id)["outcome"] == "completed"
@@ -285,9 +285,9 @@ def test_ineligible_claim_escalates(app, claim_id):
 
 
 def test_claim_changed_after_the_pause_is_not_submitted(app):
-    """Needs the graph to pass approved_claim (EXP-08).
+    """A claim edited during the pause escalates; an unchanged one is submitted.
 
-    EXP003 is the control. Without it this would pass while the graph sends no
+    EXP003 is the control. Without it this would also pass if the graph sent no
     approved_claim, because then the writer refuses every claim.
     """
     changed = app.pause("EXP001", "thread-a")["action_id"]

@@ -8,8 +8,6 @@ The UI, the graph and the tests all use the same factory.
 - Our own Bedrock account can't make live calls. Its quota is 0 and AWS denied the request to
   raise it. Live runs need a teammate's or trainer's account that can use
   `amazon.nova-lite-v1:0` and `amazon.titan-embed-text-v2:0`.
-- Real mode also needs two graph changes that aren't pushed yet. See
-  [Blocked on the graph](#blocked-on-the-graph).
 
 ## 1. Install
 
@@ -134,42 +132,24 @@ runtime = build_runtime()  # or WorkflowRuntime(build_adapters())
 python -m pytest tests/test_integration.py -q
 ```
 
-**Offline (2026-12-22): 37 passed, 2 failed.** The two failures are listed in the next section.
+**Offline (2026-12-22): 39 passed.** The full suite on a local merge of all ticket branches: 1174
+passed, 3 skipped. The three skipped tests are the live Bedrock ones.
 
 - Real: policy corpus, claims CSV, Chroma, retrieval, worker validation, reviewer rules, tools,
   audit log, graph, and the UI adapter's response check.
 - Fake: only the four model calls. The classifier and reviewer fakes replace the Bedrock client,
   so the code that builds those requests runs too.
 - Covered: cited answers, the exact "I do not know" refusal, out-of-scope questions, follow-ups
-  and thread isolation, pause and rejection, wrong action IDs and threads, ineligible claims,
-  invented citations, lookup and store failures, one audit row per request, and masking of
-  contact details in the audit file and all four model inputs.
+  and thread isolation, pause, approval and rejection, repeated approval, a claim changed after the
+  pause, wrong action IDs and threads, ineligible claims, invented citations, lookup and store
+  failures, one audit row per request, and masking of contact details in the audit file and all
+  four model inputs.
 
 The fakes return fixed replies, so this is no evidence of answer or retrieval quality.
 
 **Live:** nothing. Ingestion, the preflight and real mode have not been run against Bedrock. The
 Streamlit page has not been opened in real mode.
 
-## Blocked on the graph
-
-| Missing | Effect |
-|---|---|
-| `src.graph.build_adapters()` returning `src.runtime.build_adapters()` | The UI can't start real mode. |
-| `approved_claim=state["facts"]` in the graph's `submit_claim` call | Every approval escalates and writes nothing. |
-
-These tests need the second change. They fail on purpose until it is pushed, and must not be
-skipped or worked around:
-
-- `test_approval_writes_one_row_and_repeating_it_adds_none`
-- `test_claim_changed_after_the_pause_is_not_submitted`
-
 ## Known gaps
 
-- `WorkflowRuntime.get_approval_status` doesn't exist, so the UI's **Check approval status** button
-  can't confirm a decision after a lost response.
-- `BedrockReviewer` sends schema fields that Nova's tool documentation doesn't list, and doesn't
-  retry. The classifier already fixed both. The preflight's reviewer line will show whether it
-  matters.
 - A decision with a wrong action ID or thread is refused but leaves no audit row.
-- EXP-12's real mode supplies `approved_claim` itself, so a pass there doesn't prove that the graph
-  sends it.
