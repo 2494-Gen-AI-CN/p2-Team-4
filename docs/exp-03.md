@@ -8,12 +8,10 @@ Python verifies every citation before anything is returned.
 
 ```bash
 source .venv/Scripts/activate            # Windows Git Bash
-pip install -r requirements.txt pytest ruff
-export AWS_PROFILE=rag-course AWS_REGION=us-east-1 PYTHONUTF8=1
+python -m pip install -r requirements-dev.txt
 ```
 
-AWS settings are read only from `AWS_PROFILE` / `AWS_REGION`. No credentials go in code.
-No packages beyond the EXP-02 `requirements.txt` are needed.
+Use the [installation guide](integration.md#1-install) to create the environment first. Before any billable command, follow the [live setup](integration.md#3-prepare-a-separate-live-test-checkout) for `AWS_PROFILE`, `AWS_REGION` and tracing settings. Keep credentials out of code.
 
 ## Usage
 
@@ -142,4 +140,4 @@ Both send a fictional case to Nova Lite and are skipped unless `RUN_LIVE_BEDROCK
 - `test_live_nova_lite_unsupported_smoke` sends `unsupported` (pet boarding) and requires the
   exact refusal.
 
-**Status:** not yet run (account Bedrock quota is 0).
+**2026-12-23.** Both live tests passed in `us-east-1` with `amazon.nova-lite-v1:0`. The [12-question evaluation](../evaluation.md) also recorded supported questions that the worker declined. The two smoke tests cover a narrower set of behaviors.

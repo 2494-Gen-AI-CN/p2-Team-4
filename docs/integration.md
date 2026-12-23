@@ -5,10 +5,9 @@ EXP-01 through EXP-12 are on main. EXP-29 connects their adapters through
 the same factory for its live path and isolates the files for each scenario.
 EXP-04 controls retrieval depth separately.
 
-**Offline verification passed on 2026-12-23.** The tested tree combines EXP-29
-`a5d60b2`, main `8c6918d` and the preflight corrections in this change.
-No live Bedrock calls were made. Account access, quota, model quality, latency
-and cost remain unverified.
+**Live verification · 2026-12-23.** The final acceptance source matched merge `cd6aee5` ([PR #32](https://github.com/2494-Gen-AI-CN/p2-Team-4/pull/32)). The classifier now distinguishes unclear intent from an unknown answer. The independent reviewer sees the current draft without the previous correction, which still reaches the worker.
+
+On the first live session, Titan ingested 24 policies into 24 vectors of 1,024 dimensions. A repeat added no vectors. Seven preflight checks and all three gated provider tests passed. Preflight validates connectivity and structure. It did not catch the behavioral failures found by [acceptance testing](../scenarios.md). After both corrections all 12 live cases passed. The controlled experiment ran separately on the clean merge. See [results, rates and limitations](../evaluation.md).
 
 ## 1. Install
 
@@ -39,11 +38,12 @@ AWS configuration to empty paths for the test processes.
 
 ```bash
 export PYTHONUTF8=1 RUN_LIVE_BEDROCK=0 EXPENSEGUARD_MODE=mock
-export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false LANGCHAIN_TRACING=false
+export LANGSMITH_TRACING=false LANGSMITH_TRACING_V2=false LANGCHAIN_TRACING_V2=false LANGCHAIN_TRACING=false
 export ANONYMIZED_TELEMETRY=false STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
 export AWS_EC2_METADATA_DISABLED=true
 (
-  unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_REGION
+  unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_REGION AWS_DEFAULT_REGION
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
   export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
   python -m pytest -q -rs
   python -m pytest -q tests/exp12_integration.py
@@ -60,7 +60,9 @@ git diff --check
 git diff --cached --check
 ```
 
-| Check | Observed result with Python 3.12.10 |
+**Final offline verification.** After both live corrections and before the PR #32 commit, the maintainer manually reran the full suite. The 1,192 default tests and eight explicit EXP-12 tests yielded **1,200 passes**, with 106 additional subtests, three intentionally skipped live tests and zero failures. Ruff passed and all 36 Python files were formatted. The earlier focused regression on the corrected source passed 430 tests and ten subtests. These overlap the full suite.
+
+| Earlier EXP-29 checks before the live corrections | Observed result with Python 3.12.10 |
 |---|---|
 | Default pytest discovery | 1,192 passed, 96 subtests passed, 3 live tests skipped, 259 Chroma deprecation warnings |
 | Explicit EXP-12 integration module outside default discovery | 8 passed, 10 subtests passed |
@@ -70,13 +72,12 @@ git diff --cached --check
 | Additional offline checks | Streamlit AppTest passed. The EXP-12 live adapter path passed all 12 cases with injected offline models. |
 | Static and dependency checks | Ruff lint and formatting, compilation, Git whitespace and offline uv dependency checks passed. All 12 direct pins matched. |
 
-The two pytest groups with distinct tests total **1,200 passed**, plus 106 subtests.
-The skipped tests are two live worker checks and one live Titan retrieval check.
-The additional AppTest used the actual page, a temporary 24-chunk Chroma store
+The three gated checks (two live worker checks and one live Titan retrieval check) passed separately with Bedrock enabled.
+The additional offline AppTest used the actual page, a temporary 24-chunk Chroma store
 and the real runtime with substituted model calls. It exercised citations, lookup,
 follow-up, reviewer escalation, rejection, independent sessions and recovery after
 a lost approval response. The same request produced one audit record and one
-simulated submission. These checks do not measure model quality.
+simulated submission. These offline checks do not measure model quality.
 
 ## 3. Prepare a separate live test checkout
 
@@ -86,19 +87,21 @@ and `amazon.titan-embed-text-v2:0`. Use only fictional data and a fresh test
 checkout with no demo ledger, conflicting store or existing evaluation reports.
 Activate its environment as in step 1. Never put credentials in Git or terminal output.
 
-In a fresh Git Bash session, replace the profile placeholder and example region.
+In a fresh Git Bash session, replace the profile placeholder and choose an authorized region. The measured runs used `us-east-1`.
 Keep external tracing off even when enabling real providers.
 
 ```bash
 export AWS_PROFILE="your-profile" AWS_REGION="us-east-1" PYTHONUTF8=1
-export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false LANGCHAIN_TRACING=false
+export LANGSMITH_TRACING=false LANGSMITH_TRACING_V2=false LANGCHAIN_TRACING_V2=false LANGCHAIN_TRACING=false
 export ANONYMIZED_TELEMETRY=false STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
-export RUN_LIVE_BEDROCK=0
+export AWS_DEFAULT_REGION="$AWS_REGION" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
+export AWS_EC2_METADATA_DISABLED=true OTEL_SDK_DISABLED=true RUN_LIVE_BEDROCK=0
 ```
 
-PowerShell users can set the same values with `$env:AWS_PROFILE = "your-profile"`
-and `$env:AWS_REGION = "us-east-1"`. Set the tracing and telemetry flags above
-to `"false"` in that session too.
+In PowerShell use `$env:NAME = "value"` for each variable above. Keep
+`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`, `AWS_EC2_METADATA_DISABLED` and
+`OTEL_SDK_DISABLED` set to `"true"`. The tracing and usage collection
+switches take `"false"`. The following command examples use Git Bash.
 
 ## 4. Ingest and check the runtime
 
@@ -137,6 +140,17 @@ does not establish that every policy is current.
 | `ThrottlingException` | Check quota and request rate before retrying. |
 | `AccessDeniedException` | Confirm account, region and model permissions. |
 
+### Optional live smoke tests
+
+These are the three tests skipped by ordinary pytest discovery. The Titan test embeds all 24 policies in a temporary store and makes one lookup. Run only when authorized.
+
+```bash
+RUN_LIVE_BEDROCK=1 python -m pytest -q \
+  tests/test_grounded.py::test_live_nova_lite_smoke \
+  tests/test_grounded.py::test_live_nova_lite_unsupported_smoke \
+  tests/test_retrieval.py::test_live_titan_smoke
+```
+
 ## 5. Run live acceptance and compare retrieval depth
 
 Only after preflight passes, confirm that this is an isolated checkout and review
@@ -153,21 +167,15 @@ Hold the commit, corpus, region, model settings, prompts and dependencies fixed.
 Run both pairs with unused output names. See [evaluation.md](../evaluation.md)
 for the controls, optional pricing inputs and scoring limits.
 
-```bash
-python -m src.evaluate components --k 3 --out runtime/eval/components_k3.json &&
-python -m src.evaluate components --k 5 --out runtime/eval/components_k5.json &&
-python -m src.evaluate compare runtime/eval/components_k3.json runtime/eval/components_k5.json
-
-python -m src.evaluate scenarios --k 3 --out runtime/eval/scenarios_k3.json &&
-python -m src.evaluate scenarios --k 5 --out runtime/eval/scenarios_k5.json &&
-python -m src.evaluate compare runtime/eval/scenarios_k3.json runtime/eval/scenarios_k5.json
-```
+Follow [the priced comparison commands](../evaluation.md#how-to-reproduce) to include costs in both component reports. Preserve the acceptance reports before reusing the same mode and label.
 
 Review the controls, actual k values and model-call labels before drawing
 conclusions. EXP-04 scores 12 component questions and 10 base scenarios with
 the repeated failure included in TS-07. EXP-12 counts TS-07B and TS-11 separately.
 
 ## 6. Check the real Streamlit page
+
+The [browser check](ui.md#live-ui-results) used real providers and a fresh local ledger. It left one completed simulated submission across rejection, approval and duplicate attempts.
 
 ```bash
 EXPENSEGUARD_MODE=real python -m streamlit run app.py

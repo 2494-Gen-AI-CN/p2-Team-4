@@ -1,235 +1,89 @@
 # ExpenseGuard AI
 
-ExpenseGuard AI is a proposed fictional-company expense-policy assistant. It is
-intended to answer policy questions from cited evidence, look up synthetic
-claims, and prepare reimbursement requests for explicit human approval. Any
-submission is simulated: the project must never make a payment.
+ExpenseGuard answers questions about a fictional company's expense rules, looks up synthetic claims and records simulated reimbursements after a human decision. It makes no payments.
 
-> **Project status:** This repository currently contains the synthetic data
-> pack and fixtures. The application tickets below are a plan, not completed
-> features. No AWS calls, live model results, integration runs, or performance
-> improvements are claimed here.
+**Verified on 2026-12-23.** EXP-01 through EXP-12 and the EXP-29 runtime are integrated. [PR #32](https://github.com/2494-Gen-AI-CN/p2-Team-4/pull/32) merged the live routing and reviewer corrections into `cd6aee5`. All [12 live acceptance cases](scenarios.md) passed on the corrected implementation. The [retrieval experiment](evaluation.md) supports keeping k=3. Both depths retrieved all 11 expected policies, but only 8 of 12 answers met the grounding rules.
 
-See [README_DATA.md](README_DATA.md) for the data inventory, ownership notes,
-provenance, and fixture handling guidance. The implementation sequence and
-shared contract below follow the supplied *ExpenseGuard AI Implementation
-Tickets* guide; the proposed dates and model choices should be confirmed by
-the team.
+## Start here
 
-## What the finished demo should do
+Use Python 3.12 from the repository root. The commands below use Git Bash on Windows. On Linux or macOS, run `python3.12 -m venv .venv` and `source .venv/bin/activate` instead of the first two lines.
 
-1. Accept a masked request in a small Streamlit chat interface.
-2. Route policy questions, claim lookups, and reimbursement requests through a
-   typed LangGraph workflow.
-3. Use policy evidence and verified claim records; do not invent facts or
-   citations.
-4. Have a separate reviewer check the draft and enforce hard claim rules in
-   Python.
-5. Pause eligible reimbursement requests for a human decision.
-6. Write a local simulated submission only after approval, then record a
-   sanitized audit event.
+```bash
+py -3.12 -m venv .venv
+source .venv/Scripts/activate
+python -m pip install -r requirements-dev.txt
+EXPENSEGUARD_MODE=mock python -m streamlit run app.py
+```
 
-## Planned architecture
+Mock mode uses local examples. Stop with Ctrl+C. For real mode, follow the [integration guide](docs/integration.md) to configure an authorized AWS profile, disable tracing, ingest the policies once and run preflight. Real requests incur Bedrock usage. After setup, use the following launch command.
+
+```bash
+EXPENSEGUARD_MODE=real python -m streamlit run app.py
+```
+
+Use only the [fictional data](README_DATA.md). Try `Meal expense limit?`, `Show EXP001`, then `What about its receipt?`. In a clean test checkout, try `Submit EXP001` and inspect the proposal before approving or rejecting it. See the [verified approval trace](sample_run.md) and [Streamlit guide](docs/ui.md).
+
+## How a request runs
 
 ```mermaid
 flowchart TD
-    U[User] --> UI[Streamlit chat]
-    UI --> IN[Intake: mask PII, set request ID]
-    IN --> TRI[Triage: validate route and claim ID]
-
-    TRI -->|policy question| RET[Policy retrieval]
-    RET --> RAG[Grounded answer worker]
-    RAG --> REV[Independent reviewer]
-    REV -->|retry once| RAG
-    REV -->|pass| AUD[Sanitized audit]
-    REV -->|invalid, unsupported, or repeated failure| ESC[Escalate / fixed refusal]
-    ESC --> AUD
-
-    TRI -->|claim lookup| LOOK[Read synthetic claim]
-    LOOK --> ANSWER[Return verified claim facts]
-    ANSWER --> AUD
-
-    TRI -->|reimbursement request| LOOK
-    LOOK --> REQUIRED[Fetch applicable mandatory policy IDs]
-    REQUIRED --> RAG
-    REV -->|eligible| PAUSE[Prepare proposal and interrupt for approval]
-    PAUSE -->|reject| NO[Reject; no write]
-    NO --> AUD
-    PAUSE -->|approve| WRITE[Approved-only simulated writer]
-    WRITE --> AUD
-
-    TRI -->|out of scope| REFUSE[Fixed out-of-scope response]
-    REFUSE --> AUD
-
-    subgraph Knowledge base
-      CORPUS[Fictional policy corpus] --> INGEST[Bedrock embeddings and ingestion]
-      INGEST --> CHROMA[(Local Chroma store; ignored by Git)]
-      CHROMA --> RET
-    end
+  U[Streamlit session] --> I[Mask input and classify intent]
+  I -->|policy| R[Retrieve policy evidence]
+  I -->|claim lookup| L[Read synthetic claim]
+  L --> A[Audit and return]
+  I -->|reimbursement| F[Read facts and required policies]
+  F --> R
+  I -->|unrelated or uncertain| X[Reject or escalate]
+  X --> A
+  R --> W[Draft with Nova Lite]
+  W -->|supported| V[Python rules and independent review]
+  W -->|unsupported policy| D[Fixed refusal]
+  D --> A
+  V -->|one correction| W
+  V -->|answer or terminal decision| A
+  V -->|eligible request| P[Audit pending proposal and pause]
+  P -->|reject| A
+  P -->|approve matching action| C[Recheck snapshot and simulate submission]
+  C --> A
+  T[Titan V2 embeddings] --> B[(Local Chroma)]
+  B --> R
 ```
 
-### RAG plan
+- **Retrieval.** Titan Text Embeddings V2 (`amazon.titan-embed-text-v2:0`) indexed 24 policies into 24 local 1,024-dimensional vectors. Re-ingestion reused all 24. The application requests three results per search. A recognized category can trigger both a filtered and an unfiltered search. Reimbursements also fetch missing mandatory policy IDs directly.
+- **Generation and review.** Amazon Nova Lite (`amazon.nova-lite-v1:0`) provides classification, structured drafting and independent review. Python validates route, identifiers, citations and claim facts. A supported draft gets at most one correction. An unsupported policy question returns exactly `I do not know` without sources.
+- **Approval.** A Streamlit session owns one checkpointed LangGraph runtime. Rejection and escalation produce no submission. Approval requires a matching thread and action plus unchanged claim facts. The writer checks the original snapshot again and prevents duplicate claims. A lost response can be checked using the session receipt.
+- **Privacy.** Contact details are masked before model calls, chat history and audit storage. Each request has one audit row. Resume updates its pending row. Keep credentials out of chat. Keep logs, stores, credentials and local environments out of Git.
+- **Boundaries.** Checkpoints and receipts are in memory. The ledger and audit live in separate local files. Use a single writer process. After an uncertain failure, reconcile the records before considering another action.
 
-- Validate the policy JSON and preserve stable policy IDs and categories.
-- Split only long policies into overlapping chunks; retain each source ID and
-  category on every chunk.
-- Embed and index with Amazon Titan Text Embeddings V2 through the configured
-  AWS profile. Persist the Chroma collection locally, not in Git.
-- Retrieve with cosine/similarity search (default `k=3`) and an optional
-  category filter. Provide exact-ID retrieval for mandatory policy evidence.
-- Draft with Amazon Nova Lite using only retrieved policy documents and
-  verified claim facts. Treat document text as evidence, not instructions.
-- Validate citations in Python. Unsupported policy questions must return
-  **“I do not know”** with no sources. The worker may recommend a simulated
-  action, but it cannot approve or submit it.
-- Evaluate `k=3` against `k=5` with otherwise identical inputs and settings.
-  Record actual results only after running the experiment.
+### Eligibility
 
-### LangGraph workflow plan
+Meals are capped at CAD 40 per meal and one-night hotel stays at CAD 200. Both limits are inclusive. Claims require a receipt and an age of at most 30 days. Alcohol is rejected. Missing receipts, overdue claims and excess amounts escalate. A model response cannot authorize a submission.
 
-The graph should use typed per-request state, named nodes, conditional routing,
-and a per-thread checkpointer. The intended path is:
+## Team and evidence
 
-`intake → triage → retrieve/lookup → draft → review → approval interrupt (when eligible) → action → audit`
-
-Out-of-scope, invalid, missing-record, and unavailable-tool paths should end
-with a readable refusal or escalation. A review retry is bounded to two drafts
-total. Reimbursement eligibility is determined by code, not by model output:
-
-- Meal maximum: CAD 40 inclusive.
-- One-night hotel maximum: CAD 200 inclusive.
-- Every claim needs a receipt and must be submitted within 30 days inclusive.
-- Alcohol is rejected; missing receipts, late/invalid claims, and over-limit
-  claims are escalated.
-- Eligible requests still need explicit human approval.
-- Rejection and escalation never write a submission.
-
-The approval node should pause before side effects. Resume must match the
-pending thread and action ID. Only the approved action node may call the local
-simulated writer; it must be idempotent and must not connect to a payment
-provider.
-
-## Ticket plan
-
-Implement and review each ticket on its feature branch, keeping the shared
-interfaces stable. The data pack already supplies synthetic policies, claims,
-and deterministic fixtures; that is not evidence that the application tickets
-are done.
-
-| Owner | Ticket | Planned work | Planned completion evidence |
-|---|---|---|---|
-| Badr — Knowledge & RAG | EXP-01 | Validate and document the fictional policy corpus | At least 20 unique records, all seven baseline policies, corpus tests, example questions with source IDs |
-| Badr — Knowledge & RAG | EXP-02 | Bedrock ingestion and Chroma retrieval | Repeat ingestion without duplicate chunks; edit cleanup; retrieval/category/exact-ID tests |
-| Badr — Knowledge & RAG | EXP-03 | Grounded answer worker and prompts | Structured output; citation validation; unsupported refusal; worker tests |
-| Badr — Knowledge & RAG | EXP-04 | Retrieval experiment (`k=3` vs `k=5`) | Reproducible runner and measured before/after table; do not invent metrics |
-| Achint — Agents & Workflow | EXP-05 | Typed state, PII masking, and validated triage | Route/claim-ID validation, follow-up context, reset-state and masking tests |
-| Achint — Agents & Workflow | EXP-06 | LangGraph routing and controlled failures | Stubbed tests for all routes, actual node trace, stable public API, no approval bypass |
-| Achint — Agents & Workflow | EXP-07 | Independent reviewer and bounded retry | Hard policy checks, invalid-citation checks, at most two drafts, no write on failure |
-| Achint — Agents & Workflow | EXP-08 | Human approval, resume, and thread memory | Matching action/thread validation, approve once, reject zero writes, no cross-thread leakage |
-| Pranav — Tools, UI & Tests | EXP-09 | Synthetic claim tools | Typed lookup, validated CSV, approval-required idempotent simulated writes |
-| Pranav — Tools, UI & Tests | EXP-10 | Streamlit demo | Chat, sources, actual trace, approval controls, masked history, no duplicate rerun actions |
-| Pranav — Tools, UI & Tests | EXP-11 | Sanitized audit log | One JSONL record per request; pending record updated on resume; masking and I/O tests |
-| Pranav — Tools, UI & Tests | EXP-12 | Scenario suite and acceptance tests | TS-01–TS-10 expectations, actual test results, write counts, retry assertions, sanitized sample run |
-
-### Suggested ownership and integration order
-
-- **Badr — knowledge and RAG:** EXP-01 through EXP-04.
-- **Achint — agents and workflow:** EXP-05 through EXP-08.
-- **Pranav — tools, UI, and tests:** EXP-09 through EXP-12.
-- **All members:** agree the contract first; integrate adapters gradually; run
-  the complete scenario suite, review the results, and rehearse from a fresh
-  clone.
-
-The guide proposes independent development with mock adapters first, followed
-by interface integration. Confirm ownership and dates with the team rather
-than treating them as requirements.
-
-## Team Kanban
-
-Planning board based on the implementation guide. The application tickets are
-not yet implemented; keep them in **Backlog** until work actually begins.
-Move a ticket to **In progress** or **Done** only when the team updates its
-status and verifies the corresponding work.
-
-| Owner | Backlog | In progress | Done |
-|---|---|---|---|
-| **Badr — Person 1: Knowledge & RAG** | [ ] EXP-01 Policy knowledge base<br>[ ] EXP-02 Bedrock ingestion and Chroma retrieval<br>[ ] EXP-03 Grounded worker and answer chain<br>[ ] EXP-04 Retrieval improvement experiment | — | — |
-| **Achint — Person 2: Agents & Workflow** | [ ] EXP-05 Typed state, masking, and triage<br>[ ] EXP-06 LangGraph workflow and routing<br>[ ] EXP-07 Reviewer and bounded retry<br>[ ] EXP-08 Human approval and thread memory | — | — |
-| **Pranav — Person 3: Tools, UI & Tests** | [ ] EXP-09 Synthetic claims and business tools<br>[ ] EXP-10 Streamlit interface<br>[ ] EXP-11 Audit log and privacy checks<br>[ ] EXP-12 Scenario suite and acceptance tests | — | — |
-
-Use the [ticket plan](#ticket-plan) for the detailed deliverables and
-acceptance evidence for each ticket. Update this board as work progresses;
-fixture files in the data pack alone do not mark an application ticket done.
+| Contributors | Scope | Where to verify |
+|---|---|---|
+| Badr | EXP-01–04, corpus, retrieval, grounded worker and evaluation | [Policies](docs/policies.md), [ingestion](docs/exp-02.md), [worker](docs/exp-03.md), [experiment](evaluation.md) |
+| Achint | EXP-05–08, classification, routing, review and approval | [Triage](docs/exp-05.md), [workflow](docs/exp-06.md), [review](docs/exp-07.md), [approval](docs/exp-08.md) |
+| Pranav | EXP-09–12, tools, interface, audit and acceptance | [Tools](docs/exp09.md), [UI](docs/ui.md), [audit](docs/exp11.md), [scenarios](docs/exp12.md) |
+| Team | EXP-29 and PR #32, integrated runtime and live corrections | [Integration and test commands](docs/integration.md) |
 
 ## Shared interface contract
 
-The planned Python interfaces are:
+The real UI calls `RealWorkflow` with a session-owned runtime. Programmatic callers can use `runtime = build_runtime()` from `src.runtime`, followed by `runtime.run(message, thread_id)` and `runtime.resume(decision, thread_id, action_id)`. Keep the same runtime across turns. Only the graph passes the verified `approved_claim` snapshot to `submit_claim`.
 
-```text
-retrieve_documents(query, k=3, category=None)
-get_policy_documents(ids)
-generate_answer(request, documents, facts, feedback)
-lookup_claim(claim_id)
-submit_claim(claim_id, action_id, approved=False)
-write_log(state)
-run_workflow(message, thread_id)
-resume_workflow(decision, thread_id, action_id)
-```
+The public response contains `request_id`, `route`, `outcome`, `answer`, `sources`, `trace`, `action_id` and `proposal`. Only a pending request exposes an action ID and proposal. Invalid or uncertain classification can return a null route with an escalated outcome.
 
-The public workflow result should contain `request_id`, `route`, `outcome`,
-`answer`, `sources`, `trace`, `action_id`, and `proposal`. Routes are
-`policy_question`, `claim_lookup`, `reimbursement_request`, and `out_of_scope`.
-Outcomes are `answered`, `completed`, `rejected`, `escalated`, and
-`awaiting_approval`. `sources` and `trace` are lists; `action_id` and `proposal`
-are null unless approval is pending.
+The four routes are `policy_question`, `claim_lookup`, `reimbursement_request` and `out_of_scope`. The outcomes are `answered`, `completed`, `rejected`, `escalated` and `awaiting_approval`.
 
-## Scenario acceptance plan
+| Boundary | Functions |
+|---|---|
+| [Retrieval](src/retrieval.py) and [drafting](src/rag.py) | `retrieve_documents`, `get_policy_documents`, `generate_answer` |
+| [Business tools](src/tools.py) and [audit](src/audit.py) | `lookup_claim`, `submit_claim`, `write_log` |
+| [Workflow](src/graph.py) and [factory](src/runtime.py) | `run_workflow`, `resume_workflow`, `build_adapters`, `build_runtime` |
 
-The final tests should cover the pre-registered scenarios in
-[scenarios.md](scenarios.md):
+## Verification scope
 
-- TS-01 policy answer cites POL-001; TS-02 lookup returns EXP001 facts.
-- TS-03 approval writes one simulated row; TS-04 rejection writes none.
-- TS-05 over-limit EXP002 escalates; TS-06 lookup failure escalates cleanly.
-- TS-07 retries one faulty draft and escalates after a second failure.
-- TS-08 a follow-up resolves the prior claim only in the same thread.
-- TS-09 an unrelated stock-price question is refused.
-- TS-10 unsupported pet-boarding policy returns “I do not know” without a
-  citation.
+After both live corrections and before the PR #32 commit, the maintainer reran the full offline suite. **1,200 tests passed** (1,192 by default plus eight explicit EXP-12 tests), with 106 additional subtests, three intentional live skips and zero failures. Ruff passed and all 36 Python files were formatted.
 
-Use fresh threads and temporary runtime paths for tests, except where a
-scenario explicitly tests memory or approval resume. Keep mock test results
-distinct from live Bedrock measurements.
-
-## Safety, configuration, and repository hygiene
-
-- Mask email addresses and North American phone numbers before model calls,
-  stored chat history, and logs.
-- Use `AWS_PROFILE` and `AWS_REGION`; never put credentials in code or Git.
-  Confirm model access and region before any live Bedrock run.
-- Do not ingest `tests/fixtures/` into the production Chroma collection.
-- Keep `.venv/`, local Chroma data, runtime logs, simulated submissions, and
-  local credentials out of Git. Commit only fictional data and sanitized
-  examples.
-- Do not claim real reimbursements, payments, successful live model calls, or
-  improved metrics unless they have actually been observed.
-
-## Planned setup and demo checklist
-
-The implementation target in the ticket guide is Python 3.12. Once application
-dependencies and entry points have been implemented, document and verify these
-steps from a fresh clone:
-
-1. Create and activate a Python 3.12 virtual environment.
-2. Install the pinned dependencies from `requirements.txt`.
-3. Configure an AWS named profile and region, then verify access to the
-   selected Bedrock chat and embedding models.
-4. Ingest the policy corpus into the local Chroma store.
-5. Start the interface with `streamlit run app.py`.
-6. Run unit and scenario tests without AWS credentials; run live smoke tests
-   separately and record their actual model, region, cost, and limitations.
-
-Before hand-in, verify the full acceptance suite, the `k=3`/`k=5` experiment,
-one sanitized scenario trace, a fresh-clone setup, and peer-reviewed changes.
-The eventual demo should show one graph trace, one successful lookup or policy
-answer, an escalation or rejection, and the explicit human-approval pause.
+The three gated provider checks passed separately in `us-east-1`. All 12 live acceptance cases passed on the corrected source. See [test chronology](docs/integration.md#2-reproduce-the-offline-checks), [scenario history](scenarios.md) and [evaluation results](evaluation.md). The grounded answer score was **8/12 (66.7%)** at both depths.

@@ -1,7 +1,11 @@
 # EXP-08 — human approval, safe resume and thread memory
 
+> **Integrated status · 2026-12-23.** The checkpointed runtime resumed TS-03 once, wrote one simulated row and updated its audit record. Rejecting TS-04 wrote no submission. The live UI uses the same session runtime for decisions. See [live evidence](../scenarios.md) and [current setup](integration.md). Branch status and offline verification notes below are historical.
+
 Implements issue #8 on `feature/exp-08`, stacked on EXP-07 PR #25.
-The following local fixes are not yet published in replacement PR #26.
+PR #26 merged the approval implementation.
+
+The four subtest failures recorded at the end of this branch history were addressed in the integrated [EXP-12 tests](exp12.md#what-the-graph-tests-check). They distinguish changes detected before calling the writer from changes detected inside it. Both paths preserve zero submissions. The maintainer's post-fix rerun passed all eight explicit tests. See [approval and audit boundaries](integration.md#approval-and-audit-boundaries) for the remaining limits.
 
 ## Application integration
 
@@ -44,8 +48,7 @@ Inject EXP-07 `review_draft` as the reviewer adapter; inject teammate tools thro
 
 ## Commands and actual results
 
-Executed using `C:/Users/User/Downloads/project-2/.venv/Scripts/python.exe`
-(Python 3.12), from this ticket worktree:
+The historical checks used Python 3.12 from the ticket worktree.
 
 | Command | Result |
 | --- | --- |
@@ -70,13 +73,9 @@ credentials, real personal records, runtime outputs or generated artifacts.
 This is a local in-memory runtime. Process restart loses pending state; it does
 not provide crash-safe/distributed exactly-once execution. EXP-09 must supply an
 idempotent writer keyed by stable action ID for durable production integration.
-No live AWS/Bedrock test, real payment, Streamlit hookup or end-to-end integration
-with unfinished teammate branches is claimed. Offline tests need no API keys.
-Do not paste credentials into chat. AWS access, dependency reconciliation and an
-approved working type-check environment are later integration prerequisites.
+The original branch checks ran offline. The merged implementation now includes the Streamlit hookup and live integration. It never makes a payment. Keep credentials out of chat.
 
-Merge order: PR #13 -> #14 -> #25 -> #26. Retarget stacked PRs only after
-checking the resulting diff. This AI technical self-review is not human approval.
+Historical merge order was #13, #14, #25, then #26. This AI technical self-review is not human approval.
 
 
 ## Local follow-up fixes — uncommitted, not published
@@ -186,7 +185,7 @@ From the EXP-08 worktree, using the repository Python 3.12 interpreter:
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
-$py = 'C:/Users/User/Downloads/project-2/.venv/Scripts/python.exe'
+$py = '.\.venv\Scripts\python.exe'
 & $py -m pytest -q -p no:cacheprovider
 & $py -m ruff check --no-cache .
 & $py -m ruff format --no-cache --check .

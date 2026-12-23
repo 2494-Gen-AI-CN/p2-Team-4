@@ -1,5 +1,7 @@
 # EXP-05 implementation and handoff
 
+> **Integrated status · 2026-12-23.** The classifier now describes each intent explicitly and keeps a null route for genuine uncertainty. PR #32 corrected overuse of null routes on short requests. See [live evidence](../scenarios.md) and [current setup](integration.md). Branch status and offline verification notes below are historical.
+
 Branch: `feature/exp-05`. Python: 3.12. Scope: state, masking, and triage only.
 The implementation PDF was not present. The supplied task contract and GitHub
 [EXP-05](https://github.com/2494-Gen-AI-CN/p2-Team-4/issues/6) were used.
@@ -106,7 +108,7 @@ Actual results on Python 3.12.10:
 | Same-thread receipt follow-up; no cross-thread leakage | PASS (offline) | `test_follow_up_is_thread_local`, `test_cross_thread_and_invalid_old_id` |
 | Explicit ID precedence and fresh action state | PASS (offline) | `test_explicit_id_beats_prior_and_disagreement_escalates`, `test_reset_every_request_field_and_copy_history` |
 | Offline operation with fake classifiers; no live AWS required | PASS (offline) | All tests use fake adapters/clients; default without configuration escalates |
-| Live Nova classification quality and AWS access | NOT VERIFIED | No live AWS calls performed |
+| Live Nova classification and AWS access | Verified on the 12 acceptance cases | See [current routing evidence](../scenarios.md) |
 
 ## Integration handoff
 
@@ -135,7 +137,7 @@ using `amazon.nova-lite-v1:0`; no credentials/model calls occur on import.
 The sole tool schema is classification output and is never executed as an action.
 See [AWS Nova tool choice](https://docs.aws.amazon.com/nova/latest/userguide/tool-choice.html)
 and [Boto3 Converse](https://docs.aws.amazon.com/boto3/latest/reference/services/bedrock-runtime/client/converse.html).
-Model access, region availability, costs, and live quality remain unverified.
+That offline run did not measure model access, cost or quality.
 
 ## Decision log and technical review
 
@@ -150,10 +152,9 @@ ID handling, action-intent escalation, masking, provider failures, and dependenc
 scope. Initial review tightened follow-up matching to avoid treating incidental
 "it" as claim context and added an explicit null-route uncertainty signal with
 regression tests. No graph, claim writer, or other teammate implementation was
-added. Remaining limitations: conservative language coverage, bounded PII scope,
-and unverified live model quality. Verdict: **PASS for EXP-05 offline scope**,
-based on the passing checks above; live AWS behavior and independent human
-review remain unverified.
+added. The original **PASS for EXP-05 offline scope** covered conservative language
+handling and a limited set of PII patterns. It did not evaluate live AWS behavior
+or establish independent human approval.
 
 Git handoff: new files are `.gitignore`, `requirements.txt`,
 `requirements-dev.txt`, `src/__init__.py`, `src/state.py`, `src/privacy.py`,

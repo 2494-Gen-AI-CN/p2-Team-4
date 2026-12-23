@@ -8,11 +8,11 @@
 
 ```bash
 py -3.12 -m venv .venv && source .venv/Scripts/activate   # Windows Git Bash
-pip install -r requirements.txt pytest ruff mypy==1.19.1
-export AWS_PROFILE=rag-course AWS_REGION=us-east-1 PYTHONUTF8=1
+python -m pip install -r requirements-dev.txt
 ```
 
-AWS settings are read only from `AWS_PROFILE` / `AWS_REGION`, through the boto3 default
+Before any billable command, follow the [live setup](integration.md#3-prepare-a-separate-live-test-checkout) for profile, region and tracing settings.
+AWS settings are read from `AWS_PROFILE` / `AWS_REGION`, through the boto3 default
 chain. No credentials go in code. langchain-aws 1.10.0 requires `boto3>=1.43.64`, so
 `requirements.txt` pins `boto3==1.44.18` to keep the shared dependency aligned across branches.
 
@@ -30,7 +30,6 @@ python -m src.ingest --data PATH --store PATH --collection NAME
   Fixtures never belong in the real collection.
 - Invalid corpus or Bedrock/Chroma failures print `error: ...` and exit with code 1.
 - `runtime/` is never committed. `.gitignore` covers it, along with `.chroma/` and `chroma_db/`.
-  The file is identical to EXP-05's, so the two branches merge cleanly.
 
 ### Idempotency rules
 
@@ -148,7 +147,7 @@ python -m pytest tests/test_retrieval.py -q
 python -m mypy --strict src
 ```
 
-mypy reports one remaining error: `botocore` ships no type stubs (`import-untyped`).
+The original ticket's mypy run reported a missing `botocore` type stub (`import-untyped`). The final verification did not recheck strict typing.
 
 The offline tests use a deterministic keyword-hashing fake embedder and need no AWS
 credentials. They cover:
@@ -182,27 +181,6 @@ It ingests the real 24-policy corpus into a temporary store with real Titan v2 e
 (24 short texts plus 1 query), runs "meal maximum", asserts POL-001 is returned, and prints
 the returned chunk IDs.
 
-### Observed smoke-test output
+### Observed smoke-test results
 
-**Attempt 1 (2026-12-19), FAILED: Bedrock throttling (account quota is 0), no retrieval result.**
-
-The first `InvokeModel` call to Titan v2 was rejected. This output predates the fixed error
-messages; the same failure now prints only the exception class.
-
-```
-src.ingest.IngestionError: Policy ingestion failed: An error occurred
-(ThrottlingException) when calling the InvokeModel operation (reached max retries: 2):
-Too many requests, please wait before trying again.
-FAILED tests/test_retrieval.py::test_live_titan_smoke
-1 failed, 43 deselected in 3.69s
-```
-
-- Cause: this AWS account's applied Bedrock quota for Titan Text Embeddings V2 is 0. That
-  is a new-account restriction and can't be raised through a quota adjustment. An AWS
-  support case has been opened. Until the quota is lifted, every Titan call from this
-  account is throttled. Retries won't help, and the code is not at fault.
-- No embeddings were produced, so this run gives no evidence about retrieval quality.
-- It does show the error contract on a real provider failure: the botocore
-  `ThrottlingException` surfaced as `IngestionError`, with the cause chained.
-- A successful live run has not been recorded yet. Rerun the smoke test once the quota is
-  lifted, then record the output here.
+On 2026-12-19 a development account returned `ThrottlingException` during ingestion and produced no retrieval result. On 2026-12-23 the live Titan smoke test passed in `us-east-1` using the authorized evaluation profile. The temporary-store search returned POL-001 among its results. The separate working collection contained 24 finite, nonzero 1,024-dimensional vectors and matched all source IDs and categories. A second sync reused every chunk. Both [retrieval depths](../evaluation.md) found all 11 expected policy IDs on the supported component questions.
