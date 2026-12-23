@@ -1,13 +1,14 @@
-# Integration: running the real workflow
+# EXP-29 integration and verification
 
-`src/runtime.py` connects the real parts from EXP-01 to EXP-11 into one runtime (issue #29).
-The UI, the graph and the tests all use the same factory.
+EXP-01 through EXP-12 are on main. EXP-29 connects their adapters through
+`src.runtime`. Streamlit owns a checkpointed runtime per session. EXP-12 uses
+the same factory for its live path and isolates the files for each scenario.
+EXP-04 controls retrieval depth separately.
 
-**Status:** tested offline only. **Nothing here has run against live Bedrock yet.**
-
-- Our own Bedrock account can't make live calls. Its quota is 0 and AWS denied the request to
-  raise it. Live runs need a teammate's or trainer's account that can use
-  `amazon.nova-lite-v1:0` and `amazon.titan-embed-text-v2:0`.
+**Offline verification passed on 2026-12-23.** The tested tree combines EXP-29
+`a5d60b2`, main `8c6918d` and the preflight corrections in this change.
+No live Bedrock calls were made. Account access, quota, model quality, latency
+and cost remain unverified.
 
 ## 1. Install
 
@@ -29,86 +30,154 @@ source .venv/Scripts/activate
 pip install -r requirements-dev.txt
 ```
 
-## 2. AWS settings
+## 2. Reproduce the offline checks
 
-Set these in every terminal that runs steps 3 to 5. Use the name of your own local AWS profile.
-Never put credentials in the repository.
-
-PowerShell:
-
-```powershell
-$env:AWS_PROFILE = "your-profile"
-$env:AWS_REGION = "us-east-1"
-$env:PYTHONUTF8 = "1"
-$env:LANGSMITH_TRACING = "false"
-```
-
-bash:
+In Git Bash, use an isolated checkout and environment with outbound access blocked.
+Keep user credential files out of the test environment. The external verification
+also blocked Python socket connections and DNS, disabled metadata and redirected
+AWS configuration to empty paths for the test processes.
 
 ```bash
-export AWS_PROFILE=your-profile AWS_REGION=us-east-1 PYTHONUTF8=1 LANGSMITH_TRACING=false
+export PYTHONUTF8=1 RUN_LIVE_BEDROCK=0 EXPENSEGUARD_MODE=mock
+export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false LANGCHAIN_TRACING=false
+export ANONYMIZED_TELEMETRY=false STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+export AWS_EC2_METADATA_DISABLED=true
+(
+  unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_REGION
+  export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+  python -m pytest -q -rs
+  python -m pytest -q tests/exp12_integration.py
+  python -m pytest -q tests/test_integration.py
+  python -m pytest -q tests/test_rag.py
+  python tests/test_scenarios.py --mode mock
+  python tests/test_scenarios.py --mode offline
+)
+python -m ruff check .
+python -m ruff format --check .
+python -m compileall -q app.py src tests
+python -m pip check
+git diff --check
+git diff --cached --check
 ```
 
-With LangSmith tracing on, prompts would also be sent to LangSmith.
+| Check | Observed result with Python 3.12.10 |
+|---|---|
+| Default pytest discovery | 1,192 passed, 96 subtests passed, 3 live tests skipped, 259 Chroma deprecation warnings |
+| Explicit EXP-12 integration module outside default discovery | 8 passed, 10 subtests passed |
+| EXP-29 subset | 49 passed, including 21 preflight and CLI cases |
+| EXP-04 subset | 246 passed, including 10/10 graph scenarios at each k with fake models |
+| EXP-12 mock and offline CLI | 12/12 in each mode, no blocked cases |
+| Additional offline checks | Streamlit AppTest passed. The EXP-12 live adapter path passed all 12 cases with injected offline models. |
+| Static and dependency checks | Ruff lint and formatting, compilation, Git whitespace and offline uv dependency checks passed. All 12 direct pins matched. |
 
-## 3. Ingest the policies
+The two pytest groups with distinct tests total **1,200 passed**, plus 106 subtests.
+The skipped tests are two live worker checks and one live Titan retrieval check.
+The additional AppTest used the actual page, a temporary 24-chunk Chroma store
+and the real runtime with substituted model calls. It exercised citations, lookup,
+follow-up, reviewer escalation, rejection, independent sessions and recovery after
+a lost approval response. The same request produced one audit record and one
+simulated submission. These checks do not measure model quality.
 
-Same command in both shells. It calls Titan, so it may cost money.
+## 3. Prepare a separate live test checkout
+
+The following steps can incur charges. First confirm an authorized named profile,
+the chosen region, budget, access and quota for both `amazon.nova-lite-v1:0`
+and `amazon.titan-embed-text-v2:0`. Use only fictional data and a fresh test
+checkout with no demo ledger, conflicting store or existing evaluation reports.
+Activate its environment as in step 1. Never put credentials in Git or terminal output.
+
+In a fresh Git Bash session, replace the profile placeholder and example region.
+Keep external tracing off even when enabling real providers.
 
 ```bash
-python -m src.ingest
+export AWS_PROFILE="your-profile" AWS_REGION="us-east-1" PYTHONUTF8=1
+export LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false LANGCHAIN_TRACING=false
+export ANONYMIZED_TELEMETRY=false STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+export RUN_LIVE_BEDROCK=0
 ```
 
-The store is `runtime/chroma`. It isn't committed, so each machine needs its own. Run this again
-after `data/policies.json` changes. Unchanged policies are not embedded again.
+PowerShell users can set the same values with `$env:AWS_PROFILE = "your-profile"`
+and `$env:AWS_REGION = "us-east-1"`. Set the tracing and telemetry flags above
+to `"false"` in that session too.
 
-## 4. Preflight
+## 4. Ingest and check the runtime
 
-Run this before a demo. The graph turns every failure into the same escalation, so in the UI a
-broken AWS setup looks like a normal refusal. The preflight shows the difference.
+Use this order. The first command checks that both setting names have nonblank
+values without building AWS clients. Standalone ingestion uses the SDK configuration
+directly, so keep the guard before it. The guard cannot verify permissions.
 
 ```bash
+python -c 'from src.runtime import build_adapters; build_adapters()' &&
+python -m src.ingest &&
 python -m src.runtime --check
 ```
 
-It checks the settings and the policy store, then makes one small real call each to the
-embeddings, classifier, worker and reviewer. It may cost money.
+Ingestion syncs `data/policies.json` to the ignored `runtime/chroma` directory.
+Expect 24 chunks for this revision. Rerun after corpus changes. Unchanged chunks
+are reused. Never ingest test fixtures into the live store.
 
-| Result | Meaning |
+Preflight checks settings and opens the local store. It checks the collection
+state, distance metric, embedding fingerprint when available and a stored vector.
+It checks the query vector for finite numeric values and matching dimensions.
+It also validates classifier, worker and reviewer responses. The store sample
+does not establish that every policy is current.
+
+- Missing or blank profile or region skips all four model probes and exits 1.
+- With both settings present, all four probes run even if the store check fails.
+  This may incur charges. Only exit 0 with every line marked `OK` passes.
+- Errors report exception types and recognized service codes. An unknown service
+  code appears as `ClientError`. Keep provider debug logging and external tracing
+  disabled. An embedding failure can also indicate a mismatched vector size.
+
+| Failure | Next step |
 |---|---|
-| `OK` | The check passed. For a model, the call returned valid output. It doesn't mean the answer was good. |
-| `FAIL <error type>` | For example `FAIL WorkerError (ThrottlingException)`: our error, then the cause. |
-| `SKIPPED` | An AWS setting is missing, so no call was made. |
+| `StoreNotFoundError` | Run ingestion in this checkout. |
+| `StoreUnavailableError` | Check for an empty, incomplete or incompatible store. Rerun ingestion or rebuild in a fresh checkout, preserving the previous store. |
+| `ProfileNotFound` | Check the local profile name privately. |
+| `ThrottlingException` | Check quota and request rate before retrying. |
+| `AccessDeniedException` | Confirm account, region and model permissions. |
 
-The exit code is 0 only if every line is `OK`. It prints no error messages, setting values,
-account details or credentials.
+## 5. Run live acceptance and compare retrieval depth
 
-| Error type | Likely fix |
-|---|---|
-| `StoreNotFoundError` | Run step 3. |
-| `StoreUnavailableError` | Run step 3 again. If it still fails, delete `runtime/chroma` first. |
-| `ProfileNotFound` | `AWS_PROFILE` isn't a profile on this machine. |
-| `ThrottlingException` | Too many requests, or the account's quota is 0. |
-| `AccessDeniedException` | The account or its policy doesn't allow this model. |
+Only after preflight passes, confirm that this is an isolated checkout and review
+the temporary storage paths in `tests/exp12_support.py`. Stop on unexpected
+failures. The live harness still injects the prescribed lookup and retry faults.
 
-## 5. Start real mode
-
-PowerShell:
-
-```powershell
-$env:EXPENSEGUARD_MODE = "real"
-python -m streamlit run app.py
+```bash
+python tests/test_scenarios.py --mode real --label baseline --confirm-test-checkout
 ```
 
-bash:
+Review the 12 outcomes and sanitized traces under `runtime/`. The label names
+the report only. EXP-04 varies k for both category and fallback searches.
+Hold the commit, corpus, region, model settings, prompts and dependencies fixed.
+Run both pairs with unused output names. See [evaluation.md](../evaluation.md)
+for the controls, optional pricing inputs and scoring limits.
+
+```bash
+python -m src.evaluate components --k 3 --out runtime/eval/components_k3.json &&
+python -m src.evaluate components --k 5 --out runtime/eval/components_k5.json &&
+python -m src.evaluate compare runtime/eval/components_k3.json runtime/eval/components_k5.json
+
+python -m src.evaluate scenarios --k 3 --out runtime/eval/scenarios_k3.json &&
+python -m src.evaluate scenarios --k 5 --out runtime/eval/scenarios_k5.json &&
+python -m src.evaluate compare runtime/eval/scenarios_k3.json runtime/eval/scenarios_k5.json
+```
+
+Review the controls, actual k values and model-call labels before drawing
+conclusions. EXP-04 scores 12 component questions and 10 base scenarios with
+the repeated failure included in TS-07. EXP-12 counts TS-07B and TS-11 separately.
+
+## 6. Check the real Streamlit page
 
 ```bash
 EXPENSEGUARD_MODE=real python -m streamlit run app.py
 ```
 
-If `AWS_PROFILE` or `AWS_REGION` is missing, the UI shows "Real workflow unavailable". Submissions
-go to `runtime/submissions.jsonl` and the audit log to `runtime/audit.jsonl`. They are simulated:
-no payment is made. Pending approvals are kept in memory, so restarting the app loses them.
+Check a cited meal answer, an EXP001 lookup and receipt follow-up, and isolation
+after **New conversation**. Reject one eligible request, then approve a fresh one.
+Check that only the approval adds a row to `runtime/submissions.jsonl`.
+The audit file is `runtime/audit.jsonl`. No real payment is made.
+Missing settings show “Real workflow unavailable” with no fallback to mock mode.
 
 ## Using the factory
 
@@ -126,30 +195,16 @@ runtime = build_runtime()  # or WorkflowRuntime(build_adapters())
   `approved_claim`, because looking the claim up again would defeat the check that it hasn't
   changed since approval.
 
-## What has been tested
+## Approval and audit boundaries
 
-```bash
-python -m pytest tests/test_integration.py -q
-```
-
-**Offline (2026-12-22): 39 passed.** The full suite on a local merge of all ticket branches: 1174
-passed, 3 skipped. The three skipped tests are the live Bedrock ones.
-
-- Real: policy corpus, claims CSV, Chroma, retrieval, worker validation, reviewer rules, tools,
-  audit log, graph, and the UI adapter's response check.
-- Fake: only the four model calls. The classifier and reviewer fakes replace the Bedrock client,
-  so the code that builds those requests runs too.
-- Covered: cited answers, the exact "I do not know" refusal, out-of-scope questions, follow-ups
-  and thread isolation, pause, approval and rejection, repeated approval, a claim changed after the
-  pause, wrong action IDs and threads, ineligible claims, invented citations, lookup and store
-  failures, one audit row per request, and masking of contact details in the audit file and all
-  four model inputs.
-
-The fakes return fixed replies, so this is no evidence of answer or retrieval quality.
-
-**Live:** nothing. Ingestion, the preflight and real mode have not been run against Bedrock. The
-Streamlit page has not been opened in real mode.
-
-## Known gaps
-
-- A decision with a wrong action ID or thread is refused but leaves no audit row.
+- Each request has one audit row. Resume updates the pending row and preserves
+  the request ID and original timestamp. A wrong action ID, wrong thread or
+  replay is refused before the graph executes. It cannot consume a pending
+  approval or create a new request record. See [EXP-11](exp11.md).
+- If the response is lost, use **Check approval status** in the same session.
+  It reads the receipt for the thread, request and action without resubmitting.
+  A missing receipt calls for reconciliation. Never infer success from a timeout.
+- Pending approvals and receipts are in memory. Restarting loses them. The writer
+  rechecks the approved facts and uses a process-local lock and atomic file
+  replacement. Separate audit and submission files do not form one transaction.
+  Keep demo writes in one process and avoid concurrent external CSV edits.

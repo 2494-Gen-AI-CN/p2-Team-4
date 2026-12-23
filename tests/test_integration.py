@@ -28,7 +28,7 @@ from langchain_core.runnables import RunnableLambda
 
 from src import runtime
 from src.classifier import BedrockClassifier
-from src.ingest import ingest
+from src.ingest import ingest, open_store
 from src.reviewer import BedrockReviewer
 from src.runtime import RuntimeConfigError, build_adapters, build_runtime, run_checks
 from src.tools import CLAIMS_PATH, lookup_claim
@@ -266,13 +266,42 @@ def test_rejection_writes_nothing(app):
 
 
 def test_wrong_action_id_or_thread_writes_nothing(app):
-    action_id = app.pause("EXP001")["action_id"]
+    pending = app.pause("EXP001")
+    action_id = pending["action_id"]
+    request_id = pending["request_id"]
+    (original,) = rows(app.audit)
+    assert original["request_id"] == request_id
+    assert original["outcome"] == "awaiting_approval"
     assert app.resume("approve", "wrong-action")["outcome"] == "escalated"
     assert app.resume("approve", action_id, "thread-b")["outcome"] == "escalated"
     assert rows(app.ledger) == []
+    assert rows(app.audit) == [original]
+    assert app.workflow.get_approval_status("thread-a", request_id, action_id) is None
     # The real request is still pending, so neither attempt used it up.
     assert app.resume("reject", action_id)["outcome"] == "rejected"
+    assert rows(app.audit) == [{**original, "outcome": "rejected"}]
     assert rows(app.ledger) == []
+
+
+def test_writer_failure_cannot_issue_receipt_or_authorize_replay(app, monkeypatch):
+    pending = app.pause("EXP001")
+    action_id = pending["action_id"]
+
+    def fail_save(*args, **kwargs):
+        raise OSError("private storage detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("src.tools._save_submissions", fail_save)
+        result = app.resume("approve", action_id)
+    assert result["outcome"] == "escalated"
+    assert "private" not in json.dumps(result)
+    assert (
+        app.workflow.get_approval_status("thread-a", pending["request_id"], action_id)
+        is None
+    )
+    assert app.resume("approve", action_id)["outcome"] == "escalated"
+    assert rows(app.ledger) == []
+    assert [row["outcome"] for row in rows(app.audit)] == ["escalated"]
 
 
 @pytest.mark.parametrize("claim_id", ["EXP002", "EXP004"], ids=["over", "no-receipt"])
@@ -475,13 +504,43 @@ def test_preflight_names_an_unknown_aws_profile(
         assert "ProfileNotFound" in lines[name], name
 
 
+@pytest.mark.parametrize("code", ["private 1234", "private"])
 def test_preflight_does_not_print_an_unusual_error_code(
-    app, store, aws_settings, capsys
+    app, store, aws_settings, capsys, code
 ):
-    details = {"Code": "private 1234", "Message": ""}
+    details = {"Code": code, "Message": ""}
     app.classifier.error = ClientError({"Error": details}, "Converse")
     assert run_checks(**app.models(), persist_dir=store) is False
     assert check_lines(capsys)["classifier"] == "FAIL ClientError"
+
+
+def test_preflight_handles_a_cyclic_cause(app, store, aws_settings, capsys):
+    error = RuntimeError("private")
+    error.__cause__ = error
+    app.classifier.error = error
+    assert run_checks(**app.models(), persist_dir=store) is False
+    assert check_lines(capsys)["classifier"] == "FAIL RuntimeError"
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [[], [float("nan")] * 257, [float("inf")] * 257, [True] * 257, "private", [1.0]],
+)
+def test_preflight_rejects_unusable_embeddings(
+    app, store, aws_settings, capsys, monkeypatch, vector
+):
+    monkeypatch.setattr(app.embeddings, "embed_query", lambda _: vector)
+    assert run_checks(**app.models(), persist_dir=store) is False
+    assert check_lines(capsys)["embeddings"] == "FAIL ValueError"
+
+
+def test_preflight_rejects_an_empty_ready_store(app, tmp_path, aws_settings, capsys):
+    path = tmp_path / "empty"
+    ingest(persist_dir=path, embeddings=app.embeddings)
+    with open_store(path, None, app.embeddings, create=False) as db:
+        db.delete(ids=db.get()["ids"])
+    assert run_checks(**app.models(), persist_dir=path) is False
+    assert check_lines(capsys)["policy store"] == "FAIL StoreUnavailableError"
 
 
 def test_preflight_rejects_invalid_model_output(app, store, aws_settings, capsys):

@@ -13,8 +13,8 @@ failure into the same escalation, so this is what shows a broken AWS setup.
 """
 
 import argparse
+import math
 import os
-import re
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -29,7 +29,7 @@ from pydantic import ValidationError
 from src.approval import WorkflowRuntime
 from src.audit import write_log
 from src.classifier import BedrockClassifier, Classification, ClassifierProtocol
-from src.ingest import get_embeddings, open_store
+from src.ingest import StoreUnavailableError, get_embeddings, open_store
 from src.nodes import WorkflowAdapters
 from src.rag import generate_answer
 from src.retrieval import get_policy_documents, retrieve_documents
@@ -37,7 +37,21 @@ from src.reviewer import BedrockReviewer, ReviewerProtocol, ReviewOutput, review
 from src.tools import lookup_claim, submit_claim
 
 AWS_SETTINGS = ("AWS_PROFILE", "AWS_REGION")
-_ERROR_CODE = re.compile(r"[A-Za-z]{1,64}")
+# A provider's error code, like its message, can contain arbitrary text.
+_SAFE_ERROR_CODES = {
+    "AccessDeniedException",
+    "ExpiredTokenException",
+    "InternalServerException",
+    "ModelErrorException",
+    "ModelNotReadyException",
+    "ModelTimeoutException",
+    "ResourceNotFoundException",
+    "ServiceQuotaExceededException",
+    "ServiceUnavailableException",
+    "ThrottlingException",
+    "UnrecognizedClientException",
+    "ValidationException",
+}
 
 _CHECK_REQUEST = "What is the meal expense limit?"
 _CHECK_POLICY = {
@@ -107,8 +121,9 @@ def _error_name(error: BaseException) -> str:
     """The class name, or the AWS error code when boto3 has no class for it."""
     if isinstance(error, ClientError):
         code = error.response.get("Error", {}).get("Code")
-        if isinstance(code, str) and _ERROR_CODE.fullmatch(code):
+        if isinstance(code, str) and code in _SAFE_ERROR_CODES:
             return code
+        return "ClientError"
     return type(error).__name__
 
 
@@ -128,7 +143,9 @@ def _cause(error: BaseException) -> BaseException | None:
 def _error_type(error: BaseException) -> str:
     """Name the error and its root cause. Messages may hold account details."""
     root = error
-    while (cause := _cause(root)) is not None:
+    seen = {id(root)}
+    while (cause := _cause(root)) is not None and id(cause) not in seen:
+        seen.add(id(cause))
         root = cause
     name = _error_name(error)
     return name if root is error else f"{name} ({_error_name(root)})"
@@ -150,21 +167,32 @@ def run_checks(
     skipped, because boto3 could otherwise use a different account.
     """
     missing = _missing_settings()
+    stored_dimensions = None
 
     def check_store() -> None:
+        nonlocal stored_dimensions
         embedder = embeddings
         if embedder is None and not missing:
             try:
                 embedder = get_embeddings()
             except Exception:
                 pass  # The embeddings check reports it. Still check the store.
-        with open_store(persist_dir, None, embedder, create=False):
-            pass
+        with open_store(persist_dir, None, embedder, create=False) as store:
+            sample = store.get(limit=1, include=["embeddings"])["embeddings"]
+            if sample is None or not len(sample) or not len(sample[0]):
+                raise StoreUnavailableError("No policy vectors")
+            stored_dimensions = len(sample[0])
 
     def check_embeddings() -> None:
         embedder = embeddings if embeddings is not None else get_embeddings()
-        if not embedder.embed_query(_CHECK_REQUEST):
-            raise ValueError("Empty embedding")
+        vector = embedder.embed_query(_CHECK_REQUEST)
+        if (
+            not isinstance(vector, list)
+            or not vector
+            or (stored_dimensions is not None and len(vector) != stored_dimensions)
+            or not all(type(x) in (int, float) and math.isfinite(x) for x in vector)
+        ):
+            raise ValueError("Invalid query embedding")
 
     def check_classifier() -> None:
         model = classifier if classifier is not None else BedrockClassifier()

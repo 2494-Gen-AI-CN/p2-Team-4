@@ -16,3 +16,7 @@ Source: implementation guide EXP-12. These are proposed expectations, not execut
 | TS-10 | What is the pet boarding reimbursement rate? | policy_question | answered; writes=0 ; I do not know, no citations | Not run |
 
 See `tests/fixtures/scenarios.json` for machine-readable assertions and the repeat-failure variant. Additional component checks: invalid citations, invalid input, privacy masking, duplicate submission, mismatched action ID, separate thread isolation.
+
+The runner counts the TS-07 repeat failure separately as TS-07B. TS-11 verifies contact masking during an EXP001 lookup with zero submissions. Together these make 12 executions. The actual-result column is reserved for live runs.
+
+Separate regression tests cover exact refusal wording, stale approvals, changed claim facts, simultaneous submissions and audit updates, and lost decision responses. See [EXP-12 testing](docs/exp12.md) for the offline setup, results and limitations.
