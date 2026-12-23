@@ -1,5 +1,7 @@
 # Final combined audit: EXP-05 and EXP-06
 
+> **Integrated status · 2026-12-23.** This is a dated audit of the original feature branches. PRs #13, #14 and #32 have since merged. The historical merge hold below applied to the pre-review revisions. See [live evidence](../scenarios.md) and [current setup](integration.md). Branch status and offline verification notes below are historical.
+
 Audit date: 2026-12-18. Reviewer: coding assistant performing a fresh source,
 test, GitHub diff, and adversarial review. This is not independent human review.
 Previous completion reports were treated as historical claims, not proof.

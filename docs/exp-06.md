@@ -1,5 +1,7 @@
 # EXP-06: workflow implementation and handoff
 
+> **Integrated status · 2026-12-23.** The merged graph runs with real classifier, Chroma, worker, independent review, tool and audit adapters. Eligible requests create a pending audit row and pause before any submission. See [live evidence](../scenarios.md) and [current setup](integration.md). Branch status and offline verification notes below are historical.
+
 Branch: `feature/exp-06`, stacked on EXP-05 commit
 `3102067b495e84dce3eca53fc20be950b6caa802`. EXP-05 PR #13 was still open
 when this branch was created. Implementation and review were completed before

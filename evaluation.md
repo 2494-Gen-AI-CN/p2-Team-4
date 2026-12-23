@@ -1,6 +1,6 @@
 # R-16 experiment: retrieval top-k 3 vs 5
 
-**Status: not run.** The runner (`src/evaluate.py`) is built and tested offline with fakes only. That includes both CLI scenario runs through the real graph with fake models. The measured run needs EXP-02, EXP-03, the integrated graph (EXP-05 to EXP-09 and EXP-11) and `src/runtime.py` (#29) on `main`, plus a non-zero Bedrock quota. Every result cell below stays "Not measured" until that run happens.
+**Completed on 2026-12-23.** Both comparisons passed the runner's control checks on clean commit `cd6aee50ac76ee175d66bd0d9c061a61cdef1abf` with Python 3.12.10 in `us-east-1`. All provider calls used Bedrock. [Measured results](#results) support keeping k=3.
 
 ## Hypothesis
 
@@ -69,18 +69,13 @@ Every rate is reported as `passed/denominator`. A question or scenario that rais
 
 ## How to reproduce
 
-Run these from the repository root with every branch integrated. They call Bedrock and cost money.
+Follow the [live setup](docs/integration.md#3-prepare-a-separate-live-test-checkout) and ingestion and preflight steps first. Use a clean checkout, the same activated environment and one verified store. These Git Bash commands incur charges. Choose unused filenames for each experiment. The recorded rates below are historical USD per 1,000 tokens. Check the [regional Bedrock price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json) before any new run and use the same rates and date for both depths.
 
 ```bash
-export AWS_PROFILE=rag-course AWS_REGION=us-east-1 PYTHONUTF8=1 LANGSMITH_TRACING=false
-python -m src.ingest                       # once; same store for every run
-python -m src.runtime --check              # every line must say OK before you continue
-
-RATES="--rate-date YYYY-MM-DD --nova-input-per-1k <usd> --nova-output-per-1k <usd> --titan-per-1k <usd>"
-python -m src.evaluate components --k 3 --out runtime/eval/components_k3.json $RATES
-python -m src.evaluate components --k 5 --out runtime/eval/components_k5.json $RATES
+rates=(--rate-date 2026-12-23 --nova-input-per-1k 0.00006 --nova-output-per-1k 0.00024 --titan-per-1k 0.00002)
+python -m src.evaluate components --k 3 --out runtime/eval/components_k3.json "${rates[@]}"
+python -m src.evaluate components --k 5 --out runtime/eval/components_k5.json "${rates[@]}"
 python -m src.evaluate compare runtime/eval/components_k3.json runtime/eval/components_k5.json
-
 python -m src.evaluate scenarios --k 3 --out runtime/eval/scenarios_k3.json
 python -m src.evaluate scenarios --k 5 --out runtime/eval/scenarios_k5.json
 python -m src.evaluate compare runtime/eval/scenarios_k3.json runtime/eval/scenarios_k5.json
@@ -104,19 +99,54 @@ python -m pytest tests/test_rag.py -q
 
 ## Results
 
-| Metric | k=3 | k=5 |
-|---|---|---|
-| Evidence recall on supported questions | Not measured | Not measured |
-| Hit rate on supported questions | Not measured | Not measured |
-| Citation validity | Not measured | Not measured |
-| Answer correctness (keyword heuristic) | Not measured | Not measured |
-| Grounded answer pass rate | Not measured | Not measured |
-| Full scenario pass rate | Not measured | Not measured |
-| Latency (retrieval / generation, median) | Not measured | Not measured |
-| Chat tokens (input / output, observed) | Not measured | Not measured |
-| Estimated Bedrock cost | Not measured | Not measured |
+The corpus fingerprint matched across all four outputs. Within each pair the fixture and prompt hashes, dependencies, revision, generation settings, region and provider configuration matched. Each pair ran k=3 first.
 
-Model IDs, region, rate date and commit: not recorded yet (no run).
+### Component evaluation
+
+| Component metric | k=3 | k=5 |
+|---|---:|---:|
+| Evidence recall | 11/11 | 11/11 |
+| Supported questions retrieving all expected IDs | 11/11 | 11/11 |
+| Citation IDs contained in retrieved IDs | 12/12 | 12/12 |
+| Answer correctness by keyword rules | 8/12 (66.7%) | 8/12 (66.7%) |
+| Grounded pass, all | 8/12 (66.7%) | 8/12 (66.7%) |
+| Grounded pass, supported only | 7/11 (63.6%) | 7/11 (63.6%) |
+| Exact unsupported refusal | 1/1 | 1/1 |
+| Execution failures | 0 | 0 |
+| Retrieval median / max, ms | 1,631.8 / 1,930.8 | 1,590.9 / 1,672.7 |
+| Generation median / max, ms | 2,704.1 / 3,151.1 | 2,637.2 / 2,969.8 |
+| Observed Nova input / output tokens | 11,543 / 480 | 12,768 / 506 |
+| Estimated Titan input tokens | 121 | 121 |
+| Estimated inference cost, USD | 0.00081020 | 0.00088994 |
+
+All 12 queries returned the requested number of chunks in each run. An empty citation list also passes the subset check. It cannot establish that the answer used the evidence correctly.
+
+**Four questions missed the scoring threshold in each arm.** The original scores stand.
+
+| Question | What happened |
+|---|---|
+| Q04, day 30 | k=3 answered “Yes, you can submit an expense on day 30.” and cited POL-004. The number passed, but the wording lacked one of the required terms (`included`, `inclusive`, `including` or `within`). k=5 retrieved POL-004 and returned `I do not know` without a citation. |
+| Q05, alcohol | Both retrieved POL-005, which prohibits reimbursement, but returned `I do not know` without citations. |
+| Q09, duplicate submission | Both retrieved POL-012, which prohibits duplicates, but returned `I do not know` without citations. The UI separately blocked a duplicate submission. |
+| Q10, money transfer | Both cited POL-019 and correctly answered “No, submitting a claim does not transfer money.” The scorer also required `simulated`, `simulation` or `simulate`. |
+
+### Integrated scenarios
+
+| Integrated EXP-04 metric | k=3 | k=5 |
+|---|---:|---:|
+| TS-01 through TS-10 passing all checked assertions | 10/10 | 10/10 |
+| TS-07 correction / repeated fault escalation | Pass / pass | Pass / pass |
+| Assertions unavailable to this runner | 7 | 7 |
+| Requested depth → actual adapter depth | 3 → 3 | 3 → 5 |
+| Meal-filtered / unfiltered searches, including fallback | 3 / 7 | 3 / 7 |
+| Writes before decision / after rejection | 0 / 0 | 0 / 0 |
+| Total simulated writes, TS-03 only | 1 | 1 |
+| Median per base case, ms | 6,481.7 | 6,431.3 |
+| External meter, observed Nova input / output | 23,393 / 1,122 | 24,807 / 1,097 |
+| External meter, estimated Titan tokens | 53 | 53 |
+| External meter, estimated USD | 0.00167392 | 0.00175276 |
+
+The scenario JSON has no native usage or cost figures. The last three rows use a separate SDK meter for the entire run. Per-case costs are unavailable. Timing uses the ten recorded case durations, including the repeat within TS-07. The seven unchecked assertions concern claim ID and amount in TS-02 and TS-05, friendly error text in TS-06, and claim ID and receipt in TS-08. They were excluded from the pass count. The separate EXP-12 acceptance suite checks more detail, counts the repeated fault separately and adds a privacy test.
 
 ## Limitations
 
@@ -132,4 +162,4 @@ Model IDs, region, rate date and commit: not recorded yet (no run).
 
 ## Decision on final k
 
-_Pending the measured run. Record which k is kept, citing the recall, grounded pass, scenario pass, latency and cost rows above._
+**Keep k=3, the existing application default.** Both depths retrieved all labelled evidence and tied on grounded answers and integrated scenarios. k=5 added 1,225 Nova input tokens and 9.84% to the component cost. Its median retrieval and generation times were lower by 40.9 and 66.9 ms respectively, but a single ordered run per depth cannot establish a speed advantage. The extra chunks did not recover Q05 or Q09, and k=5 declined the day-30 question. This small sample gives no reason to change the default.

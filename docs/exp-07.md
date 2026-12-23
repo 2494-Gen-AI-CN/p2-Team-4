@@ -1,5 +1,7 @@
 # EXP-07 — independent reviewer
 
+> **Integrated status · 2026-12-23.** PR #32 prevents the Bedrock reviewer from reconsidering a previous error quoted in correction feedback. The worker still sees that feedback. Live TS-07 corrected the answer in two drafts and TS-07B escalated on the second invalid draft. See [live evidence](../scenarios.md) and [current setup](integration.md). Branch status and offline verification notes below are historical.
+
 Implements issue #7 on `feature/exp-07`, stacked on the corrected EXP-06 branch.
 The reviewer is separate from the worker and cannot approve or submit anything.
 
@@ -18,8 +20,8 @@ receipt, age and ID contradictions retry once, then escalate at attempt two.
 EXP-06 still owns the attempt counter and graph transitions.
 
 The semantic reviewer checks contextual grounding and evidence applicability.
-Its real model quality has not been measured; fake passes do not prove natural
-language correctness. All model-facing data and returned feedback are masked.
+The live retry cases exercise specific corrections. They do not measure general
+review accuracy. All model-facing data and returned feedback are masked.
 Approval/action fields are excluded from the reviewer payload. Provider errors
 and malformed output produce fixed sanitized escalation messages.
 
@@ -65,5 +67,4 @@ conditional receipt and deadline statements reach semantic review without a fals
 retry. Explicit wrong claim amounts, receipt status and expense ages still retry;
 eligibility hard rules and the two-draft ceiling are unchanged.
 
-The full offline suite passes 423 tests. These tests use deterministic providers;
-actual Nova behavior, throttling recovery and live integration are not verified.
+The ticket branch passed 423 offline tests with deterministic providers. These checks did not exercise Nova or verify throttling recovery. See the [merged verification history](integration.md#2-reproduce-the-offline-checks) for subsequent checks.
