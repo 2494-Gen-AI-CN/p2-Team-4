@@ -53,15 +53,24 @@ def mask_pii(text):
     )
     text = re.sub(phone, "[PHONE]", text)
     text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[SECRET]", text)
-    text = re.sub(r"(?i)\b(?:aws_secret_access_key|aws_session_token|api[_ -]?key|password|secret|access[_ -]?token)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", "[SECRET]", text)
+    # Accept both ordinary assignments and quoted JSON keys and values.
+    text = re.sub(
+        r"""(?i)["']?\b(?:aws_secret_access_key|aws_session_token|api[_ -]?key|password|secret|access[_ -]?token)["']?\s*[:=]\s*"""
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)""",
+        "[SECRET]",
+        text,
+    )
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "[SECRET]", text)
     return text
 
 
 def _safe_id(value):
     # IDs must remain stable; never redact an ID into a different ID.
-    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
-            or mask_pii(value) != value):
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
+        or mask_pii(value) != value
+    ):
         raise AuditDataError("Invalid or sensitive audit identifier.")
     return value
 
@@ -115,9 +124,14 @@ def _read_records(path):
                 _validate_route_outcome(row["route"], row["outcome"])
                 message, ids = row["message"], row["retrieved_ids"]
                 timestamp = datetime.fromisoformat(row["timestamp"])
-                if (request_id in records or not isinstance(message, str)
-                        or message != mask_pii(message) or not isinstance(ids, list)
-                        or ids != _unique_ids(ids) or timestamp.utcoffset() != timezone.utc.utcoffset(None)):
+                if (
+                    request_id in records
+                    or not isinstance(message, str)
+                    or message != mask_pii(message)
+                    or not isinstance(ids, list)
+                    or ids != _unique_ids(ids)
+                    or timestamp.utcoffset() != timezone.utc.utcoffset(None)
+                ):
                     raise AuditDataError("Invalid or unsafe existing audit record.")
                 records[request_id] = row
     except FileNotFoundError:
@@ -132,8 +146,14 @@ def _save_records(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                         dir=path.parent, prefix=".audit-", delete=False) as file:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=".audit-",
+            delete=False,
+        ) as file:
             temporary_path = Path(file.name)
             for row in records.values():
                 file.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -166,7 +186,9 @@ def write_log(state, *, log_path=None, mask=None):
                 if previous["outcome"] != "awaiting_approval":
                     if record["outcome"] in {previous["outcome"], "awaiting_approval"}:
                         return  # Duplicate or stale replay; keep terminal record.
-                    raise AuditDataError("Request already has a different final outcome.")
+                    raise AuditDataError(
+                        "Request already has a different final outcome."
+                    )
                 record["timestamp"] = previous["timestamp"]
                 record["message"] = previous["message"]
                 combined_ids = previous["retrieved_ids"] + record["retrieved_ids"]

@@ -6,7 +6,7 @@ From the project root, use Python 3.12. The logger uses the standard library and
 
 `src.audit.write_log(state, *, log_path=None, mask=None)` returns `None` on success. Supply the internal graph state with `request_id`, `masked_message`, `route`, `documents` (a list of dictionaries containing `id`) and `outcome`. Each line in `runtime/audit.jsonl` contains exactly six fields: `timestamp`, `request_id`, `message`, `route`, `retrieved_ids` and `outcome`. The timestamp is UTC. Document IDs come from retrieved documents in first-seen order. Document contents, prompts and extra state fields stay out of the file.
 
-Person 2 can pass `src.audit.write_log` directly as the existing `WorkflowAdapters.write_log` callback. The EXP-08 `WorkflowNodes.audit_pending` and `WorkflowNodes.audit` methods already send internal state and expect `None`. Keep the same request ID and route across resume. The graph remains responsible for masking before model calls and handling audit errors. An audit failure after submission requires checking the original action before any further submission. The log cannot authorize a payment or confirm an approval by itself.
+EXP-29 binds `src.audit.write_log` to the configured path as `WorkflowAdapters.write_log`. The EXP-08 `WorkflowNodes.audit_pending` and `WorkflowNodes.audit` methods already send internal state and expect `None`. Keep the same request ID and route across resume. The graph remains responsible for masking before model calls and handling audit errors. An audit failure after submission requires checking the original action before any further submission. The log cannot authorize a payment or confirm an approval by itself.
 
 ## Concurrency and record updates
 
@@ -22,7 +22,7 @@ The logger stages the entire JSONL file in the same directory, flushes and syncs
 
 ## Privacy and existing logs
 
-An optional `mask=` callback can provide additional masking. Its output always goes through the logger's own checks before persistence. The logger uses `src.privacy.mask_pii` when installed and retains the EXP-10 defensive email and North American phone patterns for standalone use. They handle Unicode horizontal whitespace around separators. The audit-specific rules also redact common credential assignments, access key patterns and bearer tokens. This coverage is limited to recognized formats. Keep identifiers stable and free of sensitive data.
+An optional `mask=` callback can provide additional masking. Its output always goes through the logger's own checks before persistence. The logger uses `src.privacy.mask_pii` when installed and retains the EXP-10 defensive email and North American phone patterns for standalone use. They handle Unicode horizontal whitespace around separators. The audit-specific rules also redact common credential assignments (including quoted JSON keys and values), access key patterns and bearer tokens. This coverage is limited to recognized formats. Keep identifiers stable and free of sensitive data.
 
 A masking exception or invalid return value raises a sanitized `AuditDataError` before saving. Every existing message must also pass the current masking rules. If an older message would now be redacted, the logger stops with an error and leaves the original file intact. The old file may still contain sensitive information. The logger performs no automatic migration.
 
@@ -38,3 +38,5 @@ git check-ignore -v runtime/audit.jsonl
 ```
 
 The tests use temporary directories and inspect saved JSONL. Concurrent callers synchronize at a barrier before entering the logger. Repeat the second command to exercise different thread schedules. Run the full suite with EXP-05 importable to check shared masking as well as the forced fallback. The suite also checks the original `tests/fixtures/audit_states.json`, `tests/fixtures/privacy_cases.json` and illustrative `sample_log.jsonl`. The root sample is separate from actual runtime output. The repository ignores `runtime/`, including temporary audit files.
+
+All 33 audit tests passed in the combined offline checkout. EXP-12 also checks pending and terminal audit rows against real EXP-08 callbacks. Only the runtime receipt can confirm a lost response in the same session. An invalid or mismatched resume rejected before graph execution creates no new request record.
