@@ -9,12 +9,18 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from src.ui_adapter import (
-    MockWorkflow, RealWorkflow, check_approval_status, decide_pending,
-    mask_pii, new_session, submit_message, validate_result,
+    MockWorkflow,
+    RealWorkflow,
+    check_approval_status,
+    decide_pending,
+    mask_pii,
+    new_session,
+    submit_message,
+    validate_result,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-PHONE = "416\u00A0-\u00A0555\u00A0-\u00A00100"
+PHONE = "416\u00a0-\u00a0555\u00a0-\u00a00100"
 
 
 class CountingBackend(MockWorkflow):
@@ -56,7 +62,9 @@ class UITests(unittest.TestCase):
         self.assertEqual(result["outcome"], "awaiting_approval")
         action = result["action_id"]
         self.assertTrue(decide_pending(self.state, "approve", self.backend))
-        self.assertEqual(self.backend.resume_calls, [("approve", self.state["thread_id"], action)])
+        self.assertEqual(
+            self.backend.resume_calls, [("approve", self.state["thread_id"], action)]
+        )
         self.assertEqual(self.state["latest_result"]["outcome"], "completed")
         self.assertFalse(decide_pending(self.state, "approve", self.backend))
         self.assertEqual(len(self.backend.resume_calls), 1)
@@ -111,6 +119,7 @@ class UITests(unittest.TestCase):
         class Broken:
             def run_workflow(self, message, thread_id):
                 raise RuntimeError("private secret details")
+
         self.assertFalse(submit_message(self.state, "Hello", Broken()))
         self.assertNotIn("private secret", self.state["error"])
         self.assertEqual(self.state["history"], [])
@@ -130,7 +139,10 @@ class UITests(unittest.TestCase):
         st.session_state.expenseguard_backend = self.backend
         st.button.return_value = False
         st.chat_input.return_value = None
-        with patch.dict(sys.modules, {"streamlit": st}), patch.dict(os.environ, {"EXPENSEGUARD_MODE": "mock"}):
+        with (
+            patch.dict(sys.modules, {"streamlit": st}),
+            patch.dict(os.environ, {"EXPENSEGUARD_MODE": "mock"}),
+        ):
             runpy.run_path(str(ROOT / "app.py"))
         st.caption.assert_any_call("Route: Unclassified")
         st.write.assert_any_call(answer)
@@ -138,18 +150,45 @@ class UITests(unittest.TestCase):
 
     def test_invalid_routes_and_outcomes(self):
         for route, outcome in (
-            (None, "completed"), (None, "answered"), (None, "rejected"),
-            (None, "awaiting_approval"), ("unknown", "escalated"),
-            ([], "escalated"), ("claim_lookup", "unknown"),
+            (None, "completed"),
+            (None, "answered"),
+            (None, "rejected"),
+            (None, "awaiting_approval"),
+            ("unknown", "escalated"),
+            ([], "escalated"),
+            ("claim_lookup", "unknown"),
         ):
-            with self.subTest(route=route, outcome=outcome), self.assertRaises(ValueError):
-                validate_result(dict(self.backend.fixtures["completed"], route=route, outcome=outcome))
+            with (
+                self.subTest(route=route, outcome=outcome),
+                self.assertRaises(ValueError),
+            ):
+                validate_result(
+                    dict(
+                        self.backend.fixtures["completed"], route=route, outcome=outcome
+                    )
+                )
         self.assertEqual(self.send("Company stock price?")["route"], "out_of_scope")
 
     def test_unicode_phone_masked_in_history_and_backend(self):
         self.send(f"Show EXP001 {PHONE}")
         self.assertEqual(self.backend.last_input, "Show EXP001 [PHONE]")
         self.assertEqual(self.state["history"][0]["message"], self.backend.last_input)
+
+    def test_mock_unsupported_answer_is_exact(self):
+        result = self.send("What is the pet boarding reimbursement rate?")
+        self.assertEqual(result["answer"], "I do not know")
+        self.assertEqual(result["sources"], [])
+
+    def test_credentials_masked_before_backend_and_history(self):
+        self.send(
+            'Show EXP001 password=example {"api_key": "example value"} Bearer sample'
+        )
+        self.assertEqual(
+            self.backend.last_input, "Show EXP001 [SECRET] {[SECRET]} [SECRET]"
+        )
+        self.assertEqual(self.state["history"][0]["message"], self.backend.last_input)
+        raw = dict(self.backend.fixtures["completed"], answer="secret=example")
+        self.assertEqual(validate_result(raw)["answer"], "[SECRET]")
 
     def test_masking_failure_never_forwards_raw_input(self):
         with patch("src.ui_adapter.shared_mask", side_effect=RuntimeError(PHONE)):
@@ -164,11 +203,15 @@ class UITests(unittest.TestCase):
                 self.assertEqual(mask_pii(number), "[PHONE]")
             self.send(f"Show EXP001: qa@example.invalid or {PHONE}")
             self.assertEqual(self.backend.last_input, "Show EXP001: [EMAIL] or [PHONE]")
-            self.assertEqual(self.state["history"][0]["message"], self.backend.last_input)
+            self.assertEqual(
+                self.state["history"][0]["message"], self.backend.last_input
+            )
             self.assertEqual(mask_pii("EXP001 for CAD 35.50"), "EXP001 for CAD 35.50")
 
     def test_shared_masker_and_display_fields(self):
-        cases = json.loads((ROOT / "tests/fixtures/privacy_cases.json").read_text(encoding="utf-8"))
+        cases = json.loads(
+            (ROOT / "tests/fixtures/privacy_cases.json").read_text(encoding="utf-8")
+        )
         for case in cases:
             self.assertEqual(mask_pii(case["input"]), case["expected"])
         with patch("src.ui_adapter.shared_mask", return_value="[PHONE]") as shared:
@@ -221,8 +264,10 @@ class LostReplyRuntime:
             with self.ledger.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"action_id": action_id}) + "\n")
         self.receipt = {
-            "thread_id": thread_id, "request_id": result["request_id"],
-            "action_id": action_id, "result": result,
+            "thread_id": thread_id,
+            "request_id": result["request_id"],
+            "action_id": action_id,
+            "result": result,
         }
         raise TimeoutError("private diagnostic")
 
@@ -255,9 +300,14 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(self.ledger.exists())
         self.lose_reply("approve")
         self.assertTrue(check_approval_status(self.state, self.backend))
-        self.assertEqual(self.runtime.lookup_key, (
-            self.state["thread_id"], self.pending["request_id"], self.pending["action_id"],
-        ))
+        self.assertEqual(
+            self.runtime.lookup_key,
+            (
+                self.state["thread_id"],
+                self.pending["request_id"],
+                self.pending["action_id"],
+            ),
+        )
         self.assertIsNone(self.state["pending_action_id"])
         self.assertIsNone(self.state["error"])
         self.assertEqual(len(self.state["history"]), 1)
@@ -280,8 +330,12 @@ class RecoveryTests(unittest.TestCase):
         self.lose_reply("approve")
         receipt = self.runtime.receipt
         for invalid in (
-            None, {}, dict(receipt, thread_id="wrong"), dict(receipt, request_id="wrong"),
-            dict(receipt, action_id="wrong"), dict(receipt, result=self.pending),
+            None,
+            {},
+            dict(receipt, thread_id="wrong"),
+            dict(receipt, request_id="wrong"),
+            dict(receipt, action_id="wrong"),
+            dict(receipt, result=self.pending),
             dict(receipt, result=dict(receipt["result"], thread_id="wrong")),
             dict(receipt, result=dict(receipt["result"], request_id="wrong")),
             dict(receipt, result=dict(receipt["result"], route="claim_lookup")),
@@ -289,7 +343,9 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.runtime.receipt = invalid
                 self.assertFalse(check_approval_status(self.state, self.backend))
-                self.assertEqual(self.state["pending_action_id"], self.pending["action_id"])
+                self.assertEqual(
+                    self.state["pending_action_id"], self.pending["action_id"]
+                )
                 self.assertEqual(self.state["latest_result"], self.pending)
         self.assertEqual(self.runtime.resume_calls, 1)
 
@@ -319,8 +375,15 @@ class OfflineGraphTests(unittest.TestCase):
     """Run real checkpoints and the simulated writer with offline providers."""
 
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "false"}))
-        self.enterContext(patch("socket.socket.connect", side_effect=AssertionError("Offline test")))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {"LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "false"},
+            )
+        )
+        self.enterContext(
+            patch("socket.socket.connect", side_effect=AssertionError("Offline test"))
+        )
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.ledger = Path(directory) / "submissions.jsonl"
         self.claims = Path(directory) / "claims.csv"
@@ -334,34 +397,40 @@ class OfflineGraphTests(unittest.TestCase):
         policies = json.loads((ROOT / "data/policies.json").read_text(encoding="utf-8"))
         documents = {p["id"]: dict(p, chunk_id=p["id"] + "-test") for p in policies}
         classifier = Mock()
-        classifier.classify.return_value = {"route": "reimbursement_request", "claim_id": "EXP001"}
-        proposals = {}
+        classifier.classify.return_value = {
+            "route": "reimbursement_request",
+            "claim_id": "EXP001",
+        }
 
-        # Test-only bridge for EXP-08's three-argument writer. Capture the trusted
-        # pre-pause facts, never a fresh lookup or a UI-supplied proposal.
-        def audit(state):
-            if state["outcome"] == "awaiting_approval":
-                proposals[state["action_id"]] = state["facts"].copy()
-
-        def write(claim_id, action_id, approved=False, *, approved_claim=None):
+        def write(claim_id, action_id, approved=False, *, approved_claim):
             self.writer_calls.append((claim_id, action_id, approved))
-            snapshot = proposals.pop(action_id) if approved_claim is None else approved_claim
-            return submit_claim(claim_id, action_id, approved, approved_claim=snapshot,
-                                claims_path=self.claims, submissions_path=self.ledger)
+            return submit_claim(
+                claim_id,
+                action_id,
+                approved,
+                approved_claim=approved_claim,
+                claims_path=self.claims,
+                submissions_path=self.ledger,
+            )
 
         return WorkflowAdapters(
             classifier=classifier,
             retrieve_documents=lambda query, **kwargs: [documents["POL-001"]],
             get_policy_documents=lambda ids: [documents[key] for key in ids],
-            generate_answer=lambda *args: {"answer": "CAD 35 meal.", "sources": ["POL-001"], "supported": True},
+            generate_answer=lambda *args: {
+                "answer": "CAD 35 meal.",
+                "sources": ["POL-001"],
+                "supported": True,
+            },
             reviewer=lambda state: {"decision": "pass", "feedback": ""},
             lookup_claim=lambda key: lookup_claim(key, claims_path=self.claims),
             submit_claim=write,
-            write_log=audit,
+            write_log=lambda state: None,
         )
 
     def backend(self):
         from src.graph import WorkflowRuntime
+
         return RealWorkflow(WorkflowRuntime(self.adapters()))
 
     def pause(self, backend):
@@ -377,7 +446,9 @@ class OfflineGraphTests(unittest.TestCase):
             first, second = RealWorkflow(), RealWorkflow()
         state = self.pause(first)
         pending = state["latest_result"]
-        other = second.resume_workflow("approve", state["thread_id"], pending["action_id"])
+        other = second.resume_workflow(
+            "approve", state["thread_id"], pending["action_id"]
+        )
         self.assertEqual(other["outcome"], "escalated")
         self.assertFalse(self.ledger.exists())
         self.assertTrue(decide_pending(state, "approve", first))
@@ -404,7 +475,9 @@ class OfflineGraphTests(unittest.TestCase):
         backend = self.backend()
         state = self.pause(backend)
         csv = self.claims.read_text(encoding="utf-8")
-        self.claims.write_text(csv.replace("EXP001,meal,35,true", "EXP001,meal,65,false"), encoding="utf-8")
+        self.claims.write_text(
+            csv.replace("EXP001,meal,35,true", "EXP001,meal,65,false"), encoding="utf-8"
+        )
         self.assertTrue(decide_pending(state, "approve", backend))
         self.assertEqual(state["latest_result"]["outcome"], "escalated")
         self.assertFalse(self.ledger.exists())

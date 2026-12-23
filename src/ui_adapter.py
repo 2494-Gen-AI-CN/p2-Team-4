@@ -12,7 +12,12 @@ except ModuleNotFoundError as exc:
         raise
     shared_mask = None
 
-FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "mock_graph_results.json"
+FIXTURES = (
+    Path(__file__).resolve().parents[1]
+    / "tests"
+    / "fixtures"
+    / "mock_graph_results.json"
+)
 OUTCOMES = {"answered", "completed", "rejected", "escalated", "awaiting_approval"}
 ROUTES = {"policy_question", "claim_lookup", "reimbursement_request", "out_of_scope"}
 
@@ -27,11 +32,22 @@ def mask_pii(text):
         rf"(?<!\w)(?:\+?1{separator})?(?:\(\d{{3}}\)|\d{{3}}){separator}"
         rf"\d{{3}}{separator}\d{{4}}(?!\w)"
     )
-    return re.sub(phone, "[PHONE]", text)
+    text = re.sub(phone, "[PHONE]", text)
+    text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[SECRET]", text)
+    # Accept both ordinary assignments and quoted JSON keys and values.
+    text = re.sub(
+        r"""(?i)["']?\b(?:aws_secret_access_key|aws_session_token|api[_ -]?key|password|secret|access[_ -]?token)["']?\s*[:=]\s*"""
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)""",
+        "[SECRET]",
+        text,
+    )
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "[SECRET]", text)
+    return text
 
 
 class MockWorkflow:
     """Uses the shared sample responses. No AI, tool writes or AWS calls."""
+
     def __init__(self, fixture_path=FIXTURES):
         with open(fixture_path, encoding="utf-8") as file:
             self.fixtures = json.load(file)
@@ -52,7 +68,12 @@ class MockWorkflow:
             key = "tool_failure"
         elif "stock price" in text:
             result = copy.deepcopy(self.fixtures["unsupported"])
-            result.update(route="out_of_scope", outcome="rejected", answer="This request is outside the scope of ExpenseGuard.", trace=["intake", "triage", "refuse", "audit"])
+            result.update(
+                route="out_of_scope",
+                outcome="rejected",
+                answer="This request is outside the scope of ExpenseGuard.",
+                trace=["intake", "triage", "refuse", "audit"],
+            )
             result["request_id"] = uuid4().hex
             return result
         elif claim == "EXP001" and ("submit" in text or "reimburse" in text):
@@ -70,8 +91,6 @@ class MockWorkflow:
         if key == "awaiting_approval":
             result["action_id"] = uuid4().hex
             self.pending[thread_id] = copy.deepcopy(result)
-        elif key == "unsupported":
-            result["answer"] = "I do not know. Mock mode supports the sample requests only."
         return result
 
     def resume_workflow(self, decision, thread_id, action_id):
@@ -80,10 +99,14 @@ class MockWorkflow:
         pending = self.pending.get(thread_id)
         if not pending or pending["action_id"] != action_id:
             raise ValueError("No matching pending action")
-        result = copy.deepcopy(self.fixtures["approved" if decision == "approve" else "rejected"])
+        result = copy.deepcopy(
+            self.fixtures["approved" if decision == "approve" else "rejected"]
+        )
         result["request_id"] = pending["request_id"]
         if decision == "approve":
-            result["answer"] = "Mock approval completed. No submission file was written and no money was transferred."
+            result["answer"] = (
+                "Mock approval completed. No submission file was written and no money was transferred."
+            )
         del self.pending[thread_id]
         return result
 
@@ -95,6 +118,7 @@ class RealWorkflow:
         if runtime is None:
             # The integration factory must return fresh, configured adapters.
             from src.graph import WorkflowRuntime, build_adapters
+
             adapters = build_adapters()
             if adapters is None:
                 raise ValueError("Missing workflow adapters")
@@ -116,14 +140,27 @@ class RealWorkflow:
 
 def new_session():
     return {
-        "thread_id": uuid4().hex, "history": [], "latest_result": None,
-        "pending_action_id": None, "uncertain_decision": None, "error": None,
+        "thread_id": uuid4().hex,
+        "history": [],
+        "latest_result": None,
+        "pending_action_id": None,
+        "uncertain_decision": None,
+        "error": None,
     }
 
 
 def validate_result(result):
     """Check the agreed public graph response; never trust missing fields."""
-    required = {"request_id", "route", "outcome", "answer", "sources", "trace", "action_id", "proposal"}
+    required = {
+        "request_id",
+        "route",
+        "outcome",
+        "answer",
+        "sources",
+        "trace",
+        "action_id",
+        "proposal",
+    }
     if not isinstance(result, dict) or not required.issubset(result):
         raise ValueError("Incomplete workflow response")
     if not isinstance(result["request_id"], str) or not result["request_id"]:
@@ -131,12 +168,18 @@ def validate_result(result):
     route, outcome = result["route"], result["outcome"]
     known_route = isinstance(route, str) and route in ROUTES
     unclassified = route is None and outcome == "escalated"
-    if not isinstance(outcome, str) or outcome not in OUTCOMES or not (known_route or unclassified):
+    if (
+        not isinstance(outcome, str)
+        or outcome not in OUTCOMES
+        or not (known_route or unclassified)
+    ):
         raise ValueError("Invalid workflow route or outcome")
     if not isinstance(result["answer"], str):
         raise ValueError("Invalid answer")
     for field in ("sources", "trace"):
-        if not isinstance(result[field], list) or not all(isinstance(item, str) for item in result[field]):
+        if not isinstance(result[field], list) or not all(
+            isinstance(item, str) for item in result[field]
+        ):
             raise ValueError("Invalid evidence or trace")
     if result["outcome"] == "awaiting_approval":
         if route != "reimbursement_request":
@@ -144,13 +187,23 @@ def validate_result(result):
         proposal = result["proposal"]
         if not isinstance(result["action_id"], str) or not result["action_id"]:
             raise ValueError("Missing action ID")
-        if not isinstance(proposal, dict) or not {"claim_id", "amount", "description"}.issubset(proposal):
+        if not isinstance(proposal, dict) or not {
+            "claim_id",
+            "amount",
+            "description",
+        }.issubset(proposal):
             raise ValueError("Missing proposal")
         amount = proposal["amount"]
-        if (not isinstance(proposal["claim_id"], str) or not proposal["claim_id"]
-                or not isinstance(proposal["description"], str) or not proposal["description"]
-                or isinstance(amount, bool) or not isinstance(amount, (int, float))
-                or not math.isfinite(amount) or amount < 0):
+        if (
+            not isinstance(proposal["claim_id"], str)
+            or not proposal["claim_id"]
+            or not isinstance(proposal["description"], str)
+            or not proposal["description"]
+            or isinstance(amount, bool)
+            or not isinstance(amount, (int, float))
+            or not math.isfinite(amount)
+            or amount < 0
+        ):
             raise ValueError("Invalid proposal")
     elif result["action_id"] is not None or result["proposal"] is not None:
         raise ValueError("Terminal response contains pending action")
@@ -161,7 +214,11 @@ def validate_result(result):
     clean["trace"] = [mask_pii(s) for s in clean["trace"]]
     if clean["proposal"] is not None:
         proposal = clean["proposal"]
-        clean["proposal"] = {"claim_id": mask_pii(proposal["claim_id"]), "amount": proposal["amount"], "description": mask_pii(proposal["description"])}
+        clean["proposal"] = {
+            "claim_id": mask_pii(proposal["claim_id"]),
+            "amount": proposal["amount"],
+            "description": mask_pii(proposal["description"]),
+        }
     return clean
 
 
@@ -174,7 +231,9 @@ def submit_message(state, message, backend):
         masked = mask_pii(message.strip())
         result = validate_result(backend.run_workflow(masked, state["thread_id"]))
     except Exception:
-        state["error"] = "The workflow could not return a valid response. Please contact the project team."
+        state["error"] = (
+            "The workflow could not return a valid response. Please contact the project team."
+        )
         return False
     state["history"].append({"message": masked, "result": result})
     state["latest_result"] = result
@@ -190,7 +249,9 @@ def _finish_decision(state, response):
         or result["request_id"] != state["latest_result"]["request_id"]
         or result["route"] != "reimbursement_request"
         or result["outcome"] not in {"completed", "rejected", "escalated"}
-        or (state["uncertain_decision"] == "reject" and result["outcome"] == "completed")
+        or (
+            state["uncertain_decision"] == "reject" and result["outcome"] == "completed"
+        )
     ):
         raise ValueError("Unexpected approval result")
     state["history"][-1]["result"] = result
@@ -204,14 +265,20 @@ def _finish_decision(state, response):
 def decide_pending(state, decision, backend):
     """Send a decision once. An interrupted call may already have taken effect."""
     action_id = state["pending_action_id"]
-    if not action_id or state.get("uncertain_decision") or decision not in {"approve", "reject"}:
+    if (
+        not action_id
+        or state.get("uncertain_decision")
+        or decision not in {"approve", "reject"}
+    ):
         return False
     state["uncertain_decision"] = decision
     try:
         response = backend.resume_workflow(decision, state["thread_id"], action_id)
         return _finish_decision(state, response)
     except Exception:
-        state["error"] = "Decision unconfirmed. Check approval status before continuing."
+        state["error"] = (
+            "Decision unconfirmed. Check approval status before continuing."
+        )
         return False
 
 
@@ -233,5 +300,7 @@ def check_approval_status(state, backend):
             raise ValueError("No matching receipt")
         return _finish_decision(state, receipt["result"])
     except Exception:
-        state["error"] = "Status unavailable. The decision remains unconfirmed. Contact the project team."
+        state["error"] = (
+            "Status unavailable. The decision remains unconfirmed. Contact the project team."
+        )
         return False

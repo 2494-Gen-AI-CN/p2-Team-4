@@ -1,7 +1,12 @@
 import os
 import streamlit as st
 from src.ui_adapter import (
-    MockWorkflow, RealWorkflow, check_approval_status, decide_pending, new_session, submit_message,
+    MockWorkflow,
+    RealWorkflow,
+    check_approval_status,
+    decide_pending,
+    new_session,
+    submit_message,
 )
 
 st.set_page_config(page_title="ExpenseGuard AI", page_icon="🧾", layout="centered")
@@ -11,7 +16,13 @@ def show_result(result):
     st.write(result["answer"])
     route = result["route"] if result["route"] is not None else "Unclassified"
     st.caption("Route: " + route)
-    labels = {"answered": "Answered", "completed": "Completed", "rejected": "Rejected", "escalated": "Escalated", "awaiting_approval": "Awaiting approval"}
+    labels = {
+        "answered": "Answered",
+        "completed": "Completed",
+        "rejected": "Rejected",
+        "escalated": "Escalated",
+        "awaiting_approval": "Awaiting approval",
+    }
     outcome = result["outcome"]
     if outcome in {"answered", "completed"}:
         st.success(labels[outcome])
@@ -20,13 +31,23 @@ def show_result(result):
     else:
         st.warning(labels[outcome])
     st.markdown("**Sources**")
-    st.write(", ".join(result["sources"]) if result["sources"] else "No policy sources returned.")
+    st.write(
+        ", ".join(result["sources"])
+        if result["sources"]
+        else "No policy sources returned."
+    )
     st.markdown("**Workflow path**")
-    st.write(" → ".join(result["trace"]) if result["trace"] else "No execution path returned.")
+    st.write(
+        " → ".join(result["trace"])
+        if result["trace"]
+        else "No execution path returned."
+    )
 
 
 st.title("ExpenseGuard AI")
-st.caption("Company expense questions, claim lookup and simulated reimbursement requests.")
+st.caption(
+    "Company expense questions, claim lookup and simulated reimbursement requests."
+)
 mode = os.getenv("EXPENSEGUARD_MODE", "mock").lower()
 if mode not in {"mock", "real"}:
     st.error("Invalid workflow mode. Set EXPENSEGUARD_MODE to mock or real.")
@@ -40,12 +61,18 @@ if "expenseguard_ui" not in st.session_state:
     st.session_state.expenseguard_ui = new_session()
 if "expenseguard_backend" not in st.session_state:
     try:
-        st.session_state.expenseguard_backend = MockWorkflow() if mode == "mock" else RealWorkflow()
+        st.session_state.expenseguard_backend = (
+            MockWorkflow() if mode == "mock" else RealWorkflow()
+        )
     except Exception:
         if mode == "real":
-            st.error("Real workflow unavailable. Check the graph dependencies and adapter configuration.")
+            st.error(
+                "Real workflow unavailable. Check the graph dependencies and adapter configuration."
+            )
         else:
-            st.error("Cannot load mock responses. Check tests/fixtures/mock_graph_results.json.")
+            st.error(
+                "Cannot load mock responses. Check tests/fixtures/mock_graph_results.json."
+            )
         st.stop()
 
 state = st.session_state.expenseguard_ui
@@ -91,7 +118,9 @@ if pending:
             st.rerun()
     else:
         left, right = st.columns(2)
-        if left.button("Approve", key="approve_" + state["pending_action_id"], type="primary"):
+        if left.button(
+            "Approve", key="approve_" + state["pending_action_id"], type="primary"
+        ):
             decide_pending(state, "approve", backend)
             st.rerun()
         if right.button("Reject", key="reject_" + state["pending_action_id"]):
