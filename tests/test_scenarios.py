@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from exp12_support import (
@@ -135,6 +135,26 @@ class ReportTests(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn("Passed: 0/12. Failed: 0. Blocked: 12.", report)
+
+    def test_missing_provider_configuration_is_blocked(self):
+        class RuntimeConfigError(RuntimeError):
+            pass
+
+        graph = Mock()
+        graph.build_adapters.side_effect = RuntimeConfigError("private diagnostic")
+        modules = {
+            "src": Mock(graph=graph),
+            "src.runtime": Mock(RuntimeConfigError=RuntimeConfigError),
+            "src.audit": Mock(),
+            "src.tools": Mock(),
+        }
+        with tempfile.TemporaryDirectory() as path, patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(
+                Blocked, "^Missing live provider configuration$"
+            ):
+                with RealBackend(Path(path)):
+                    self.fail("Missing configuration must stop before graph execution")
+        graph.build_adapters.assert_called_once_with()
 
     def test_fail_and_blocked_are_not_passes(self):
         selected = cases()[:3]

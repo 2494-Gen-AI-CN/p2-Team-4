@@ -264,7 +264,12 @@ class RealBackend:
                     raise Blocked(
                         "Missing src.graph.build_adapters() for live providers"
                     )
-                adapters = factory()
+                from src.runtime import RuntimeConfigError
+
+                try:
+                    adapters = factory()
+                except RuntimeConfigError as exc:
+                    raise Blocked("Missing live provider configuration") from exc
         except ImportError as exc:
             raise Blocked("Missing graph, tools, audit or provider dependency") from exc
         if not callable(getattr(adapters, "generate_answer", None)):

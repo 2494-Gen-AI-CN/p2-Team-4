@@ -17,18 +17,11 @@ python -m unittest discover -s tests -p "test_scenarios.py" -v
 python tests/test_scenarios.py --mode mock
 ```
 
-The 15 methods include the original five, seven answer checks and three reporting checks. TS-10 compares the original answer directly with `I do not know`. Extra text, case changes, whitespace, citations or writes fail. Only `expected_answer_contains` uses a case-insensitive substring search.
+The 16 methods include the original five, seven answer checks and four reporting checks. A missing EXP-29 provider configuration is reported as BLOCKED. TS-10 compares the original answer directly with `I do not know`. Extra text, case changes, whitespace, citations or writes fail. Only `expected_answer_contains` uses a case-insensitive substring search.
 
 ### Combined offline checkout
 
-Use a separate disposable directory so that the tests and reports never touch demo storage. Copy EXP-12's current tests, fixtures, data and `sample_log.jsonl` into it. Add the following files from the published commits, preserving paths. No branch merge is needed.
-
-| Source | Files |
-|---|---|
-| EXP-08 `d593f1b6c7a7764f239a6d1d4d96fed433d7b1f8` | All of `src/` including validation, the six `tests/test_*.py` modules, `requirements.txt` and `requirements-dev.txt` |
-| EXP-09 `a488cc09284b7f7122e8e2143b10233603d830de` | `src/tools.py`, `tests/test_tools.py` |
-| EXP-10 `4efc4ac28541466b8da043e94c64124aa8c50b1a` | `app.py`, `src/ui_adapter.py`, `tests/test_ui_adapter.py` |
-| EXP-11 `de45add4c2a189e4c3eb3d7ed1b0a65e174a60d5` | `src/audit.py`, `tests/test_audit.py` |
+Use a disposable checkout so tests and reports never touch demo storage. Start with main at `aaa7bbc` (EXP-01 through EXP-08), then include EXP-09 tools, EXP-10 UI, EXP-11 audit, these EXP-12 tests and EXP-29 at `a5d60b2` in that order. Keep the datasets, fixtures, configuration and tests from main. Install the combined pins with `python -m pip install -r requirements-dev.txt` in an isolated environment. Leave `RUN_LIVE_BEDROCK` unset or set to `0` for these tests.
 
 The verified environment used Python 3.12.10, LangGraph 1.3.5, Pydantic 2.12.5, pytest 9.0.2 and Ruff 0.14.10. Run these commands inside the combined directory.
 
@@ -41,7 +34,7 @@ python -m unittest discover -s tests -p "exp12_integration.py" -v
 python tests/test_scenarios.py --mode offline
 ```
 
-Default pytest discovery passed 646 tests and 96 subtests. This already includes the component checks above. Run `exp12_integration.py` explicitly because its name falls outside default discovery. Its eight tests exercise the graph with network connections disabled. They passed with ten subtests. Keeping them separate allows standalone testing without the other branches.
+The pre-merge combined checkout passed 1,182 tests and 96 subtests under default discovery. Three live provider tests were skipped. These counts include the component tests and EXP-29. Run `exp12_integration.py` explicitly because its name falls outside default discovery. Its eight tests exercise the graph with network connections disabled. They passed with ten subtests. Keeping them separate allows standalone testing without the other branches.
 
 ## What the graph tests check
 
@@ -58,17 +51,18 @@ The CLI writes `runtime/exp12_<mode>_<label>_results.md` and `runtime/exp12_<mod
 
 **PASS** means every assertion matched. **FAIL** means a mismatch or unexpected error. **BLOCKED** means a prerequisite such as the graph or adapter configuration was unavailable. There is no mock fallback. The CLI exits nonzero for any failure or blocked case.
 
-With the commits above and the aligned EXP-12 tests, mock and offline each passed 12/12 with zero blocked cases. TS-05 returned `reimbursement_request` and `escalated`, included EXP002 and CAD 65.0, and produced one audit row and zero submissions. The original expectations are unchanged.
+In the combined checkout, mock and offline each passed 12/12 with zero blocked cases. TS-05 returned `reimbursement_request` and `escalated`, included EXP002 and CAD 65.0, and produced one audit row and zero submissions. The original expectations are unchanged.
 
 ## Live integration and evaluation
 
-`src.graph.build_adapters(**options)` lazily delegates to `src.runtime.build_adapters`. That factory is published separately on EXP-29 (`de8da18`). A separate checkout with EXP-02 (`9e4d1b9`), EXP-03 (`b77bb48`) and EXP-29 passed all 39 tests in `tests/test_integration.py` with local Chroma and offline model substitutes. This suite is separate from the 646 tests above. Live Bedrock access, policy ingestion with the live embeddings model and the measured comparison remain unverified.
+`src.graph.build_adapters(**options)` delegates to the separate EXP-29 module `src.runtime`. All 39 EXP-29 tests passed with local Chroma and offline model substitutes. The live provider setup, ingestion with live embeddings, model quality and costs remain unverified.
 
-Before live execution, verify authorization, region, budget, model access, ingestion, isolated storage, provider configuration and effective retrieval depth. The published retrieval node passes `k=3`. Coordinate with Person 1 to actually change the effective setting for the second run. The following commands may incur charges.
+Before any live run, verify authorization, region, budget, model access, ingestion and temporary storage. The following acceptance command can incur charges.
 
 ```bash
 python tests/test_scenarios.py --mode real --label baseline --confirm-test-checkout
-python tests/test_scenarios.py --mode real --label improved --confirm-test-checkout
 ```
 
-Run the first at k=3, change only retrieval depth to k=5, reset state and run the second. `--label` only names the report. Record the effective settings, measured latency and cost separately. Preserve failures and blocked cases in the comparison. Only copy verified live outcomes to `scenarios.md` and a sanitized successful live TS-03 trace to `sample_run.md`. Person 1 can compare the two actual runs in `evaluation.md`. Neither offline nor mock runs demonstrate improved AI performance.
+The EXP-12 `--label` option only names the report. The graph requests k=3 by default. For a controlled comparison, use EXP-04's `python -m src.evaluate scenarios --k 3 --out runtime/baseline.json` and repeat with `--k 5 --out runtime/improved.json` under the same conditions. These commands also require live authorization. The evaluation runner overrides retrieval depth, checks the ten fixture cases and includes the repeated failure under TS-07. TS-11 is an additional EXP-12 privacy check. Offline tests verified both depths with injected model substitutes. No performance improvement is claimed.
+
+Keep failures and blocked cases in the comparison. Record only genuine live outcomes in `scenarios.md` and a sanitized successful live TS-03 trace in `sample_run.md`. Keep raw logs private and outside Git.
