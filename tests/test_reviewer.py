@@ -86,6 +86,7 @@ def test_hard_rules_cannot_be_overridden(category, amount, days, receipt, decisi
     "draft",
     [
         "EXP001 is recommended for approval. The CAD 40 limit applies.",
+        "EXP001 for CAD 35. The CAD 40 limit applies.",
         "If a receipt is missing, claims are held.",
         "When a receipt is missing, claims require manual review.",
         "Claims must be submitted within 30 days since the expense.",
@@ -103,6 +104,8 @@ def test_policy_rules_are_not_mistaken_for_record_contradictions(draft):
     "draft",
     [
         "EXP001: CAD 40.",
+        "EXP001 for CAD 40.",
+        "EXP001 for $40.",
         "EXP001 amount is CAD 40.",
         "The claim amount is CAD 40.",
         "EXP001 receipt missing.",
