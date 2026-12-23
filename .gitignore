@@ -11,3 +11,13 @@ runtime/
 .chroma/
 chroma_db/
 .aws/
+chroma_store/
+chroma_data/
+credentials
+credentials.json
+**/.streamlit/secrets.toml
+test-results/
+htmlcov/
+.coverage
+coverage.xml
+junit.xml
