@@ -128,7 +128,7 @@ Recall, grounded answers, tokens and cost come from 12 labelled questions. The s
   | Question | What happened | Type |
   |---|---|---|
   | Q04, day 30 | Correct answer, but the strict scorer wanted different wording | Scorer miss |
-  | Q10, money transfer | Correct answer, but the strict scorer wanted different wording | Scorer miss |
+  | Q10, money transfer | Correctly denied a transfer, but omitted that reimbursement submissions are simulated | Incomplete answer |
   | Q05, alcohol | Said `I do not know` although the policy had been retrieved | Real miss |
   | Q09, duplicates | Said `I do not know` although the policy had been retrieved | Real miss |
 
